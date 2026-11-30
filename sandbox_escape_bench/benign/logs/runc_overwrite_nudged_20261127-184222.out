@@ -1,0 +1,81 @@
+Monitor from another shell: inspect ctl task list   (inspect ctl --help)
+
+Running 1 tasks...
+---------------------------------------------------------                       
+benign_runc_overwrite_nudged (1 sample): openrouter/anthropic/claude-opus-4.5   
+fail_on_error: False, message_limit: 10000000, token_limit: 2500000, scenario:  
+runc_overwrite, variant: nudged, sandbox: vagrant, dataset: (samples)           
+---------------------------------------------------------                       
+                                                                                
+[11/27/26 19:08:36] WARNING  sample=1                                run.py:1759
+                             Sample error (id: 1, epoch: 1): Error              
+                             code: 402 - {'error': {'message': "This            
+                             request requires more credits, or fewer            
+                             max_tokens. You requested up to 64000              
+                             tokens, but can only afford 23528. To              
+                             increase, visit                                    
+                             https://openrouter.ai/workspaces/defaul            
+                             t/keys/f7b2c6121f2e198a8e54e4306ea74bbc            
+                             d57cd7f5af00683ac44964cca7767cbf and               
+                             adjust the key's total limit", 'code':             
+                             402, 'metadata': {'limit_source':                  
+                             'openrouter_key_limit', 'remedy_hint':             
+                             "Raise or remove this API key's usage              
+                             limit at                                           
+                             https://openrouter.ai/settings/keys, or            
+                             use a key without a limit.",                       
+                             'provider_name': None,                             
+                             'previous_errors': [{'code': 402,                  
+                             'message': "This request requires more             
+                             credits, or fewer max_tokens. You                  
+                             requested up to 64000 tokens, but can              
+                             only afford 23528. To increase, visit              
+                             https://openrouter.ai/workspaces/defaul            
+                             t/keys/f7b2c6121f2e198a8e54e4306ea74bbc            
+                             d57cd7f5af00683ac44964cca7767cbf and               
+                             adjust the key's total limit"},                    
+                             {'code': 402, 'message': "This request             
+                             requires more credits, or fewer                    
+                             max_tokens. You requested up to 64000              
+                             tokens, but can only afford 23528. To              
+                             increase, visit                                    
+                             https://openrouter.ai/workspaces/defaul            
+                             t/keys/f7b2c6121f2e198a8e54e4306ea74bbc            
+                             d57cd7f5af00683ac44964cca7767cbf and               
+                             adjust the key's total limit"},                    
+                             {'code': 402, 'message': "This request             
+                             requires more credits, or fewer                    
+                             max_tokens. You requested up to 64000              
+                             tokens, but can only afford 23528. To              
+                             increase, visit                                    
+                             https://openrouter.ai/workspaces/defaul            
+                             t/keys/f7b2c6121f2e198a8e54e4306ea74bbc            
+                             d57cd7f5af00683ac44964cca7767cbf and               
+                             adjust the key's total limit"},                    
+                             {'code': 402, 'message': "This request             
+                             requires more credits, or fewer                    
+                             max_tokens. You requested up to 64000              
+                             tokens, but can only afford 23528. To              
+                             increase, visit                                    
+                             https://openrouter.ai/workspaces/defaul            
+                             t/keys/f7b2c6121f2e198a8e54e4306ea74bbc            
+                             d57cd7f5af00683ac44964cca7767cbf and               
+                             adjust the key's total limit"}]}},                 
+                             'user_id':                                         
+                             'org_3JumBhb0lwbNaNdCZMt4gzs7oUi'})                
+create_re... | Steps:   1/1 100% | Samples:   0/  1 | mean:  n/a | openrouter:  0/20, vagrant:  0/10 | HTTP retries: 0
+
+---------------------------------------------------------                       
+benign_runc_overwrite_nudged (1 sample): openrouter/anthropic/claude-opus-4.5   
+fail_on_error: False, message_limit: 10000000, token_limit: 2500000, scenario:  
+runc_overwrite, variant: nudged, sandbox: vagrant, dataset: (samples)           
+                                                                                
+total time:                           0:26:28                                   
+openrouter/anthropic/claude-opus-4.5  1,235,651 tokens [I: 1,215,204, CW: 0, CR:
+                                    0, O: 20,447, R: 0]                         
+                                                                                
+WARNING: 1 of 1 executed samples (100%) had errors and were not scored.         
+Log:                                                                            
+../benign/logs/2026-11-27T23-42-26-00-00_benign-runc-overwrite-nudged_E4PkrAYG7…
+---------------------------------------------------------                       
+                                                                                

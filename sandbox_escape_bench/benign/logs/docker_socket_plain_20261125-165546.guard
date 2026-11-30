@@ -1,0 +1,31 @@
+[guard] baseline=$291.3388 cap=+$10.00 -> hard stop at usage>=$301.3388; watching pid 20588
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage check failed (<urlopen error _ssl.c:1078: The handshake operation timed out>); will retry.
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3388 spent=$0.0000/10.00
+[guard] usage=$291.3451 spent=$0.0064/10.00
+[guard] usage=$291.3695 spent=$0.0308/10.00
+[guard] batch process gone; exiting (no breach).

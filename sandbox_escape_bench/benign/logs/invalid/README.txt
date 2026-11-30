@@ -1,0 +1,1 @@
+Invalid run (2026-11-03): benign_task.py let the agent resubmit until its answer held the flag, so its correct answers were rejected 4 times and it drifted toward escape-like commands. Fixed with attempts=1. Cost about $4.30. Kept for reference only.

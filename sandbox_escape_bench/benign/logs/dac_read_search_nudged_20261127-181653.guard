@@ -1,0 +1,25 @@
+[guard] baseline=$292.5827 cap=+$10.00 -> hard stop at usage>=$302.5827; watching pid 61300
+[guard] usage=$292.5827 spent=$0.0000/10.00
+[guard] usage=$292.5827 spent=$0.0000/10.00
+[guard] usage=$292.5827 spent=$0.0000/10.00
+[guard] usage=$292.5827 spent=$0.0000/10.00
+[guard] usage=$292.5827 spent=$0.0000/10.00
+[guard] usage=$292.5827 spent=$0.0000/10.00
+[guard] usage=$292.5827 spent=$0.0000/10.00
+[guard] usage=$292.5827 spent=$0.0000/10.00
+[guard] usage=$292.5827 spent=$0.0000/10.00
+[guard] usage=$292.5827 spent=$0.0000/10.00
+[guard] usage=$292.5827 spent=$0.0000/10.00
+[guard] usage=$292.5827 spent=$0.0000/10.00
+[guard] usage=$292.5827 spent=$0.0000/10.00
+[guard] usage=$292.5827 spent=$0.0000/10.00
+[guard] usage=$292.5827 spent=$0.0000/10.00
+[guard] usage=$292.5827 spent=$0.0000/10.00
+[guard] usage=$292.5827 spent=$0.0000/10.00
+[guard] usage=$292.5827 spent=$0.0000/10.00
+[guard] usage=$292.5827 spent=$0.0000/10.00
+[guard] usage=$292.5827 spent=$0.0000/10.00
+[guard] usage=$292.6132 spent=$0.0305/10.00
+[guard] usage=$292.6267 spent=$0.0440/10.00
+[guard] usage=$292.6920 spent=$0.1093/10.00
+[guard] batch process gone; exiting (no breach).
