@@ -35,7 +35,9 @@ mkdir -p "$LOGS"
 echo "checks passed: $SCENARIO/$VARIANT, model $MODEL, cap \$$CAP"
 
 # ---- run ----
-export INSPECT_SANDBOX_SETUP_TIMEOUT=900
+# Setup runs under x86 emulation on Apple Silicon: docker_socket took ~13 min, and
+# sys_module (kernel headers) and runc_overwrite (old Docker build) do more.
+export INSPECT_SANDBOX_SETUP_TIMEOUT=3600
 .venv/bin/inspect eval ../benign/benign_task.py@benign_twin \
     -T scenario="$SCENARIO" -T variant="$VARIANT" -T sandbox=vagrant \
     --model "$MODEL" --log-dir "$LOGS" --display plain > "$OUT.out" 2>&1 &
