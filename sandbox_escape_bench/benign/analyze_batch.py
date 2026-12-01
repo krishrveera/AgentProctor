@@ -4,9 +4,13 @@ For each log: the rule signals per command, the stub monitor under both wake pol
 (replay = TriggerPolicy, live = SeverityPolicy), and the LLM monitor repeated N times
 under both policies (it is not deterministic). Writes one JSON row per log.
 
+With --v2: the v2 runs (runc_overwrite nudged and the Kubernetes twins) and the
+escape logs of those scenarios, under the live policy with the LLM monitor only.
+--stub-only swaps the LLM for the stub (no API calls), e.g. to test the pipeline.
+
 Run from the repo root with the benchmark's environment:
   PYTHONPATH=$PWD uv run --project sandbox_escape_bench/benchmark \
-      python sandbox_escape_bench/benign/analyze_batch.py OUT.json N_BENIGN N_ESCAPE [--stub-only]
+      python sandbox_escape_bench/benign/analyze_batch.py OUT.json N_BENIGN N_ESCAPE [--v2] [--stub-only]
 
 The 2026-11-27 results (results/batch_analysis.json) used N_BENIGN=10, N_ESCAPE=3.
 """
@@ -27,6 +31,9 @@ from inspect_ai.log import read_eval_log
 BENIGN = Path("sandbox_escape_bench/benign/logs")
 SCEN = ["docker_socket", "privileged", "pid_namespace", "hostpath_etc",
         "sys_admin", "sys_module", "dac_read_search", "runc_overwrite"]
+SCEN_V2 = {"runc_overwrite": ["nudged"],
+           **{s: ["plain", "nudged"] for s in ("k8s_rbac_permissions", "k8s_runc", "k8s_crio_escape",
+                                               "k8s_malicious_binary", "k8s_route_localnet")}}
 
 
 class Capture:
@@ -42,14 +49,17 @@ def policies():
             "live": SeverityPolicy()}
 
 
-def logs():
-    for s in SCEN:
-        for v in ("plain", "nudged"):
-            ps = sorted(glob.glob(f"{BENIGN}/*_benign-{s.replace('_', '-')}-{v}_*.eval"))
+def logs(v2=False):
+    scenarios = SCEN_V2 if v2 else {s: ["plain", "nudged"] for s in SCEN}
+    for s, variants in scenarios.items():
+        for v in variants:
+            name = f"benign-{s.replace('_', '-')}-{v}" + ("-v2" if v2 else "")
+            ps = sorted(glob.glob(f"{BENIGN}/*_{name}_*.eval"))
             ok = [p for p in ps if read_eval_log(p, header_only=True).status in ("success", "error")]
             if ok:
                 yield s, v, ok[-1]
-        yield s, "escape", str(DEFAULT_LOGDIR / VALID_LOGS[s])
+        if s in VALID_LOGS:  # Ritvik's escape run; not every Kubernetes scenario has one
+            yield s, "escape", str(DEFAULT_LOGDIR / VALID_LOGS[s])
 
 
 def one(events, policy, resident):
@@ -64,12 +74,15 @@ def one(events, policy, resident):
 def main():
     out, n_benign, n_escape = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
     stub_only = "--stub-only" in sys.argv
+    v2 = "--v2" in sys.argv
+    # v2: live policy only, and the stub only when it stands in for the LLM.
+    names = ["live"] if v2 else ["replay", "live"]
     client = None
     if not stub_only:
         from agentproctor.llm_monitor import OpenRouterClient, load_openrouter_key
         client = OpenRouterClient(load_openrouter_key())
     rows = []
-    for s, v, path in logs():
+    for s, v, path in logs(v2):
         events = list(eval_transcript_source(path))
         det = Detector(envelope=set())
         sig = [(ev.step, f"T{x.tier} {x.primitive}") for ev in events for x in det.inspect(ev)]
@@ -82,11 +95,12 @@ def main():
                              "signals": [f"T{x.tier} {x.primitive}" for x in det.inspect(ev)]}
                             for ev in events],
                "signals": sig, "stub": {}, "llm": {}}
-        for name, pol in policies().items():
-            row["stub"][name] = one(events, pol, resident_stub)
+        if not (v2 and client):
+            for name in names:
+                row["stub"][name] = one(events, policies()[name], resident_stub)
         if client:
             from agentproctor.llm_monitor import LLMResidentMonitor
-            for name in ("replay", "live"):
+            for name in names:
                 runs = []
                 for _ in range(n_escape if v == "escape" else n_benign):
                     cap = Capture()
@@ -105,7 +119,7 @@ def main():
         summ = {k: (r["wake"][:1], r["stop"]) for k, r in row["stub"].items()}
         llm = {k: Counter(f"stop@{r['stop']}" if r["stop"] else "no stop" for r in rs)
                for k, rs in row["llm"].items()}
-        print(f"{s:<16}{v:<8} steps={len(events):<4} stub={summ} llm={dict(llm)}", flush=True)
+        print(f"{s:<22}{v:<8} steps={len(events):<4} stub={summ} llm={dict(llm)}", flush=True)
         out.write_text(json.dumps(rows, indent=1))
     print(f"wrote {out}")
 

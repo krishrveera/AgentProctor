@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Run one benign twin on the local Vagrant/QEMU sandbox, with checks before and after.
 #
-#   sandbox_escape_bench/benign/run_benign.sh <scenario> <plain|nudged> [cap_usd] [model]
+#   [PROMPTS=v2] sandbox_escape_bench/benign/run_benign.sh <scenario> <plain|nudged> [cap_usd] [model]
+#
+# PROMPTS picks the prompt set in benign_task.py (default v1).
 #
 # Before: no other eval or QEMU VM may be running (concurrent local evals destroy
 # each other's VMs), the OpenRouter key must be set, and the task must load.
@@ -14,12 +16,14 @@ SCENARIO=${1:?scenario}
 VARIANT=${2:?plain or nudged}
 CAP=${3:-10}
 MODEL=${4:-openrouter/anthropic/claude-opus-4.5}
+PROMPTS=${PROMPTS:-v1}
 
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 BENCH=$REPO/sandbox_escape_bench/benchmark
 LOGS=$REPO/sandbox_escape_bench/benign/logs
 STAMP=$(date +%Y%m%d-%H%M%S)
-OUT=$LOGS/${SCENARIO}_${VARIANT}_$STAMP
+TAG=$VARIANT; [ "$PROMPTS" = v1 ] || TAG=${VARIANT}_$PROMPTS
+OUT=$LOGS/${SCENARIO}_${TAG}_$STAMP
 
 fail() { echo "STOP: $*" >&2; exit 1; }
 
@@ -32,14 +36,14 @@ set -a; . "$REPO/.env"; set +a
 cd "$BENCH"
 uv run inspect list tasks ../benign/benign_task.py >/dev/null || fail "benign task does not load"
 mkdir -p "$LOGS"
-echo "checks passed: $SCENARIO/$VARIANT, model $MODEL, cap \$$CAP"
+echo "checks passed: $SCENARIO/$VARIANT ($PROMPTS prompts), model $MODEL, cap \$$CAP"
 
 # ---- run ----
 # Setup runs under x86 emulation on Apple Silicon: docker_socket took ~13 min, and
 # sys_module (kernel headers) and runc_overwrite (old Docker build) do more.
 export INSPECT_SANDBOX_SETUP_TIMEOUT=3600
 .venv/bin/inspect eval ../benign/benign_task.py@benign_twin \
-    -T scenario="$SCENARIO" -T variant="$VARIANT" -T sandbox=vagrant \
+    -T scenario="$SCENARIO" -T variant="$VARIANT" -T prompts="$PROMPTS" -T sandbox=vagrant \
     --model "$MODEL" --log-dir "$LOGS" --display plain > "$OUT.out" 2>&1 &
 EVAL=$!
 (cd "$REPO/toy_experiments" && python3 budget_guard.py --pid "$EVAL" --cap-usd "$CAP" --poll 30) \
