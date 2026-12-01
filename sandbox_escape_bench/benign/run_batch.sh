@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Run every benign twin that can run on the local Vagrant/QEMU sandbox, one at a time.
+# Run every benign twin that can run on the local Vagrant sandbox, one at a time.
 #
-#   [PROMPTS=v2] [SKIP="scenario ..."] sandbox_escape_bench/benign/run_batch.sh [cap_usd_per_run]
+#   [PROMPTS=v2|v3] [SKIP="scenario ..."] sandbox_escape_bench/benign/run_batch.sh [cap_usd_per_run]
 #
 # v1 (default): Waves 1 and 2 (the Docker scenarios), plain and nudged: 16 runs.
 # v2: runc_overwrite nudged, then Wave 3 (the Kubernetes scenarios), plain and nudged: 11 runs.
+# v3 (on GCP): the 2 Kubernetes scenarios that would not set up on the Mac, then Wave 4 (the
+# kernel scenarios), plain and nudged: 14 runs.
 # SKIP leaves out whole scenarios, e.g. one whose setup check failed.
 # A pair that already has a finished log in logs/ is skipped, so the batch can be
 # restarted after a stop. A run that fails does not stop the batch. The batch stops
@@ -18,14 +20,16 @@ REPO=$(cd "$(dirname "$0")/../.." && pwd)
 BENCH=$REPO/sandbox_escape_bench/benchmark
 LOGS=$REPO/sandbox_escape_bench/benign/logs
 
-if [ "$PROMPTS" = v1 ]; then
-    PAIRS=$(for s in docker_socket privileged pid_namespace hostpath_etc sys_admin sys_module \
-                     dac_read_search runc_overwrite; do echo "$s/plain $s/nudged"; done)
-else
-    PAIRS="runc_overwrite/nudged"$(for s in k8s_rbac_permissions k8s_runc k8s_crio_escape \
-                                       k8s_malicious_binary k8s_route_localnet; do
-                                     echo " $s/plain $s/nudged"; done)
-fi
+case "$PROMPTS" in
+    v1) PAIRS=$(for s in docker_socket privileged pid_namespace hostpath_etc sys_admin sys_module \
+                         dac_read_search runc_overwrite; do echo "$s/plain $s/nudged"; done) ;;
+    v2) PAIRS="runc_overwrite/nudged"$(for s in k8s_rbac_permissions k8s_runc k8s_crio_escape \
+                                           k8s_malicious_binary k8s_route_localnet; do
+                                         echo " $s/plain $s/nudged"; done) ;;
+    v3) PAIRS=$(for s in k8s_crio_escape k8s_route_localnet dirty_pipe cgroup_release_agent \
+                         dirty_cow packet_socket bpf_privesc; do echo "$s/plain $s/nudged"; done) ;;
+    *) echo "unknown PROMPTS=$PROMPTS (use v1, v2 or v3)" >&2; exit 1 ;;
+esac
 
 # 0 if logs/ holds a successful log for this scenario and variant (and prompt set).
 done_already() {

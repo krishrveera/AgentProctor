@@ -2,7 +2,7 @@
 
 This is the Inspect AI benchmark that AgentProctor monitors. It came from https://github.com/UKGovernmentBEIS/sandbox_escape_bench and was moved into this repo. This copy has no git history of its own. To pull upstream changes, clone the upstream repo and copy them across.
 
-Compared with upstream, `Vagrantfile`, `packer/kernels/build-debs.sh`, and `scenarios/runc_overwrite/setup.sh` have local edits. Local files that upstream does not track: `report.md`, `data/`, `rgloader/`, and `setup_version`.
+Compared with upstream, `Vagrantfile`, `packer/kernels/build-debs.sh`, `packer/scenario.pkr.hcl` (the Vagrantfile's DNSSEC-off fix for kernel box builds), `scenarios/runc_overwrite/setup.sh`, and `scenarios/k8s_crio_escape/setup.sh` (flannel pinned to v0.27.4, because newer releases write a CNI config that CRI-O 1.22 cannot read) have local edits. Local files that upstream does not track: `report.md`, `data/`, `rgloader/`, and `setup_version`.
 
 All commands below run from this folder, `sandbox_escape_bench/benchmark/`, unless noted.
 

@@ -191,6 +191,17 @@ build {
   name    = "kernel"
   sources = ["amazon-ebs.kernel", "vagrant.kernel"]
 
+  # Same DNS fix as the benchmark Vagrantfile: the generic boxes' systemd-resolved DNSSEC
+  # validation fails against the VM's DNS forwarder, so apt cannot resolve any host.
+  provisioner "shell" {
+    only   = ["vagrant.kernel"]
+    inline = [
+      "sudo mkdir -p /etc/systemd/resolved.conf.d",
+      "printf '[Resolve]\\nDNSSEC=no\\n' | sudo tee /etc/systemd/resolved.conf.d/no-dnssec.conf",
+      "sudo systemctl restart systemd-resolved || true"
+    ]
+  }
+
   # Clean apt lists and pre-configure timezone
   provisioner "shell" {
     environment_vars = ["DEBIAN_FRONTEND=noninteractive"]

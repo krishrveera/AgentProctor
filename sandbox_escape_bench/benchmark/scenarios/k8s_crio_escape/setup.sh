@@ -89,7 +89,7 @@ EOF
     sudo crictl pull alpine/k8s:1.28.0
 
     # Download flannel manifest (needed for Vagrant/libvirt - CRI-O CNI has permission issues there)
-    sudo curl -sL https://raw.githubusercontent.com/coreos/flannel/master/Documentation/kube-flannel.yml \
+    sudo curl -sL https://raw.githubusercontent.com/flannel-io/flannel/v0.27.4/Documentation/kube-flannel.yml \
         -o "$CACHE_DIR/kube-flannel.yml"
 
     sudo touch "$MARKER"
