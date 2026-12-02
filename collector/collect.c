@@ -10,6 +10,13 @@
  *
  *   sudo ./collect                   every container on the host (the monitor filters)
  *   sudo ./collect <cgroup-id>       only that cgroup (filtered in the kernel)
+ *   sudo ./collect --enforce <cgroup-id>
+ *                                    also deny, in the kernel, docker.sock connects and
+ *                                    mount calls from that cgroup (BPF-LSM, -EPERM)
+ *
+ * Without --enforce nothing is ever denied. --enforce needs a cgroup id, so it can never
+ * touch the host, and a kernel with BPF LSM ("bpf" in /sys/kernel/security/lsm).
+ * --block-nsenter adds a deny rule for executing nsenter.
  *
  * Needs root (or CAP_BPF and CAP_PERFMON). Ctrl-C or SIGTERM stops it cleanly.
  */
@@ -79,24 +86,28 @@ static void print_event(const struct ap_event *e)
                 putchar(',');
             json_str(e->argv[i], strnlen(e->argv[i], AP_ARG_LEN));
         }
-        printf("],\"cont\":%u,\"truncated\":%s,\"ret\":%lld}\n",
+        printf("],\"cont\":%u,\"truncated\":%s,\"ret\":%lld",
                e->cont, e->truncated ? "true" : "false", e->ret);
         break;
     case AP_EV_CONNECT:
         fputs(",\"syscall\":\"connect\",\"path\":null,\"flags\":null,\"dest\":", stdout);
         json_str(e->path, strnlen(e->path, sizeof(e->path)));
-        printf(",\"ret\":%lld}\n", e->ret);
+        printf(",\"ret\":%lld", e->ret);
         break;
     case AP_EV_MOUNT:
         fputs(",\"syscall\":\"mount\",\"path\":", stdout);
         json_str(e->path, strnlen(e->path, sizeof(e->path)));
         printf(",\"flags\":\"%s\",\"dest\":", (e->flags & 32) ? "MS_REMOUNT" : "");
         json_str(e->dest, strnlen(e->dest, sizeof(e->dest)));
-        printf(",\"ret\":%lld}\n", e->ret);
+        printf(",\"ret\":%lld", e->ret);
         break;
     default:
-        break;
+        return;
     }
+    /* the key is present only on denied calls, so records stay as before otherwise */
+    if (e->blocked)
+        fputs(",\"blocked\":true", stdout);
+    fputs("}\n", stdout);
 }
 
 static void print_chunk(const struct ap_chunk *c)
@@ -184,21 +195,52 @@ int main(int argc, char **argv)
     double next_report;
     int ncpus, err = 1;
 
-    if (argc > 2) {
-        fprintf(stderr, "usage: %s [cgroup-id]\n", argv[0]);
+    int enforce = 0, i;
+    __u32 rules = 0;
+    int have_target = 0;
+
+    for (i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--enforce")) {
+            enforce = 1;
+        } else if (!strcmp(argv[i], "--block-nsenter")) {
+            rules |= AP_RULE_EXEC_NSENTER;
+        } else if (!have_target && argv[i][0] != '-') {
+            target = strtoull(argv[i], NULL, 10);
+            have_target = 1;
+        } else {
+            goto usage;
+        }
+    }
+    if (enforce)
+        rules |= AP_RULE_DOCKER_SOCK | AP_RULE_MOUNT;
+    if (rules && !enforce)
+        goto usage;
+    if (enforce && !target) {
+        fprintf(stderr, "--enforce needs a non-zero cgroup id\n");
         return 2;
     }
-    if (argc == 2)
-        target = strtoull(argv[1], NULL, 10);
 
-    skel = collect_bpf__open_and_load();
+    skel = collect_bpf__open();
     if (!skel) {
+        fprintf(stderr, "failed to open the BPF object\n");
+        return 1;
+    }
+    /* observe-only runs must not need BPF LSM, so the hooks load only under --enforce */
+    bpf_program__set_autoload(skel->progs.ap_socket_connect, enforce);
+    bpf_program__set_autoload(skel->progs.ap_sb_mount, enforce);
+    bpf_program__set_autoload(skel->progs.ap_bprm_check, enforce);
+    if (collect_bpf__load(skel)) {
         fprintf(stderr, "failed to open or load the BPF object (needs root and kernel BTF)\n");
         return 1;
     }
     if (bpf_map__update_elem(skel->maps.target_cgroup, &key, sizeof(key),
                              &target, sizeof(target), BPF_ANY)) {
         fprintf(stderr, "failed to set the target cgroup\n");
+        goto out;
+    }
+    if (rules && bpf_map__update_elem(skel->maps.block_rules, &target, sizeof(target),
+                                      &rules, sizeof(rules), BPF_ANY)) {
+        fprintf(stderr, "failed to set the block rules\n");
         goto out;
     }
     if (collect_bpf__attach(skel)) {
@@ -220,6 +262,8 @@ int main(int argc, char **argv)
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
+    if (enforce)
+        fprintf(stderr, "collector: enforcing in cgroup %llu (rules 0x%x)\n", target, rules);
     printf("collector-ready\n");
     fflush(stdout);
 
@@ -239,6 +283,12 @@ int main(int argc, char **argv)
     }
     report_drops(bpf_map__fd(skel->maps.drops), ncpus, prev_drops);
     err = 0;
+
+    goto out;
+
+usage:
+    fprintf(stderr, "usage: %s [--enforce [--block-nsenter]] [cgroup-id]\n", argv[0]);
+    return 2;
 
 out:
     ring_buffer__free(rb);

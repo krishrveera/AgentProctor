@@ -21,6 +21,11 @@ enum ap_kind {
     AP_EV_ARG_CHUNK = 4,   /* the rest of one long argument of a process launch */
 };
 
+/* Bits of a cgroup's entry in the `block_rules` map: what the LSM hooks deny there. */
+#define AP_RULE_DOCKER_SOCK  (1u << 0)   /* connect to a unix socket named docker.sock */
+#define AP_RULE_MOUNT        (1u << 1)   /* any mount(2) call */
+#define AP_RULE_EXEC_NSENTER (1u << 2)   /* exec of a binary named nsenter */
+
 /* Slots of the `drops` counter map: why an event was lost. */
 enum ap_drop {
     AP_DROP_RINGBUF = 0,   /* the ring buffer was full (a reserve or output failed) */
@@ -42,6 +47,7 @@ struct ap_event {
     unsigned int argc;                /* execve: argv strings captured in this record */
     unsigned int cont;                /* execve: bit i set = argv[i] continues in chunk records */
     unsigned int truncated;           /* execve: more arguments than AP_MAX_ARGS */
+    unsigned int blocked;             /* an LSM hook denied the call (ret is then an -EPERM) */
     char comm[16];
     char path[AP_PATH_LEN];           /* execve: filename; connect: socket path; mount: device */
     char dest[AP_PATH_LEN];           /* mount: target directory */

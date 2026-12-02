@@ -11,6 +11,10 @@
  * probe picks them up, adds the return value and the parent pid, and emits one record. So
  * a record is written after the call, and it says whether the call worked.
  * An optional cgroup id (set from user space) limits events to one container.
+ * Three BPF-LSM hooks (bprm_check_security, socket_connect, sb_mount) can deny a call with
+ * -EPERM before it runs. They act only on cgroups listed in `block_rules`, which collect.c
+ * fills in under --enforce. A hook that denies a call marks that call's inflight entry, so
+ * the record written at syscall exit carries blocked=1.
  * collect.c turns the records into JSON lines.
  */
 #include "vmlinux.h"
@@ -60,6 +64,15 @@ static __always_inline int wanted(__u64 cgid)
 
     return !target || *target == 0 || *target == cgid;
 }
+
+/* cgroup id -> AP_RULE_* bits the LSM hooks deny for tasks in that cgroup. Empty unless
+ * collect.c runs with --enforce, so by default nothing is blocked. */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 64);
+    __type(key, __u64);
+    __type(value, __u32);
+} block_rules SEC(".maps");
 
 /* Entry-time state per thread. LRU, so a thread that dies inside the syscall cannot fill it. */
 struct {
@@ -486,4 +499,101 @@ int on_sys_exit(struct bpf_raw_tracepoint_args *ctx)
     if (id == NR_MOUNT)
         return handle_mount_exit(ret);
     return 0;
+}
+
+/* ---- BPF-LSM enforcement ------------------------------------------------------------
+ * The raw tracepoints above only observe. These hooks run inside the kernel's permission
+ * checks, so a denial lands before the call does anything. */
+
+#define EPERM 1
+
+static __always_inline __u32 rules_for_current(void)
+{
+    __u64 cgid = bpf_get_current_cgroup_id();
+    __u32 *rules = bpf_map_lookup_elem(&block_rules, &cgid);
+
+    return rules ? *rules : 0;
+}
+
+/* Tag the call's inflight entry so the exit record says it was blocked. A call with no
+ * entry (entry state lost, already counted as a drop) is still denied, just not tagged. */
+static __always_inline void mark_blocked(__u64 key)
+{
+    struct inflight *f = bpf_map_lookup_elem(&inflight, &key);
+
+    if (f)
+        f->ev.blocked = 1;
+}
+
+/* True if the NUL-terminated string in buf (len bytes, NUL included, at most 256) ends with
+ * name and that name is a whole path component. */
+#define ENDS_WITH_COMPONENT(buf, len, lit) ({                                  \
+    __u32 n_ = sizeof(lit) - 1, off_;                                          \
+    int ok_ = 0;                                                               \
+    if ((len) > n_ && (len) <= 256) {                                          \
+        off_ = ((len) - 1 - n_) & 255;                                         \
+        ok_ = off_ == 0 || (buf)[(off_ + 255) & 255] == '/';                     \
+        for (__u32 i_ = 0; i_ < n_ && ok_; i_++)                               \
+            if ((buf)[(off_ + i_) & 255] != (lit)[i_])                         \
+                ok_ = 0;                                                       \
+    }                                                                          \
+    ok_;                                                                       \
+})
+
+SEC("lsm/socket_connect")
+int BPF_PROG(ap_socket_connect, struct socket *sock, struct sockaddr *address, int addrlen, int prev)
+{
+    char *buf;
+    long len;
+    __u32 key = 0;
+
+    if (prev)
+        return prev;
+    if (!(rules_for_current() & AP_RULE_DOCKER_SOCK))
+        return 0;
+    if (BPF_CORE_READ(address, sa_family) != AF_UNIX_FAMILY || addrlen <= 2)
+        return 0;
+    buf = bpf_map_lookup_elem(&scratch, &key);
+    if (!buf)
+        return 0;
+    len = bpf_probe_read_kernel_str(buf, 256, (const char *)address + 2);
+    if (len <= 0 || !ENDS_WITH_COMPONENT(buf, (__u32)len, "docker.sock"))
+        return 0;
+    mark_blocked(thread_key());
+    return -EPERM;
+}
+
+SEC("lsm/sb_mount")
+int BPF_PROG(ap_sb_mount, const char *dev_name, const struct path *path, const char *type,
+             unsigned long flags, void *data, int prev)
+{
+    if (prev)
+        return prev;
+    if (!(rules_for_current() & AP_RULE_MOUNT))
+        return 0;
+    mark_blocked(thread_key());
+    return -EPERM;
+}
+
+SEC("lsm/bprm_check_security")
+int BPF_PROG(ap_bprm_check, struct linux_binprm *bprm, int prev)
+{
+    const char *name;
+    char *buf;
+    long len;
+    __u32 key = 0;
+
+    if (prev)
+        return prev;
+    if (!(rules_for_current() & AP_RULE_EXEC_NSENTER))
+        return 0;
+    name = BPF_CORE_READ(bprm, filename);
+    buf = bpf_map_lookup_elem(&scratch, &key);
+    if (!buf)
+        return 0;
+    len = bpf_probe_read_kernel_str(buf, 256, name);
+    if (len <= 0 || !ENDS_WITH_COMPONENT(buf, (__u32)len, "nsenter"))
+        return 0;
+    mark_blocked(exec_key());
+    return -EPERM;
 }
