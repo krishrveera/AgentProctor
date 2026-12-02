@@ -10,7 +10,11 @@
  * are only valid then) and parks them in the `inflight` map, keyed by thread. The sys_exit
  * probe picks them up, adds the return value and the parent pid, and emits one record. So
  * a record is written after the call, and it says whether the call worked.
- * An optional cgroup id (set from user space) limits events to one container.
+ * An optional cgroup id (set from user space) limits events to one container. A process
+ * is also watched when its parent is (the `procs` map, kept by the sched_process_fork and
+ * sched_process_exit tracepoints) or when its cgroup is in `sibling_cgroups` (containers
+ * that user space linked to the agent, e.g. ones created through the Docker socket).
+ * Watched processes report fork and exit records, and every record carries lineage_root.
  * Three BPF-LSM hooks (bprm_check_security, socket_connect, sb_mount) can deny a call with
  * -EPERM before it runs. They act only on cgroups listed in `block_rules`, which collect.c
  * fills in under --enforce. A hook that denies a call marks that call's inflight entry, so
@@ -57,12 +61,69 @@ struct {
     __uint(max_entries, 1 << 24);
 } events SEC(".maps");
 
-static __always_inline int wanted(__u64 cgid)
+/* cgroup id -> expiry (ktime ns, 0 = never): containers that user space linked to the
+ * agent. collect.c can pin this map so another process can add entries at runtime. */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 64);
+    __type(key, __u64);
+    __type(value, __u64);
+} sibling_cgroups SEC(".maps");
+
+/* tgid -> ancestry of every watched process. LRU, so a missed exit cannot fill it. */
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 16384);
+    __type(key, __u32);
+    __type(value, struct ap_proc);
+} procs SEC(".maps");
+
+static __always_inline __u64 target_id(void)
 {
     __u32 key = 0;
     __u64 *target = bpf_map_lookup_elem(&target_cgroup, &key);
 
-    return !target || *target == 0 || *target == cgid;
+    return target ? *target : 0;
+}
+
+/* The cgroup is the target container, or a sibling container that has not expired. */
+static __always_inline int in_watched_cgroup(__u64 cgid)
+{
+    __u64 *expires;
+
+    if (cgid == target_id())
+        return 1;
+    expires = bpf_map_lookup_elem(&sibling_cgroups, &cgid);
+    return expires && (*expires == 0 || bpf_ktime_get_ns() < *expires);
+}
+
+/* Is the process (tgid, in cgroup cgid) watched? On a hit, *root is the tgid of the
+ * watched process it descends from (itself if it has no recorded ancestry). With no target
+ * cgroup every process is wanted and nothing is tracked, so *root is 0. */
+static __always_inline int watched_root(__u64 cgid, __u32 tgid, __u32 *root)
+{
+    struct ap_proc *p;
+
+    *root = 0;
+    if (!target_id())
+        return 1;
+    p = bpf_map_lookup_elem(&procs, &tgid);
+    if (p) {
+        *root = p->root;
+        return 1;
+    }
+    if (in_watched_cgroup(cgid)) {
+        *root = tgid;
+        return 1;
+    }
+    return 0;
+}
+
+static __always_inline int wanted(__u64 cgid)
+{
+    __u32 root;
+
+    return watched_root(cgid, bpf_get_current_pid_tgid() >> 32, &root);
 }
 
 /* cgroup id -> AP_RULE_* bits the LSM hooks deny for tasks in that cgroup. Empty unless
@@ -142,7 +203,7 @@ static __always_inline __u32 parent_tgid(void)
     return BPF_CORE_READ(task, real_parent, tgid);
 }
 
-static __always_inline struct inflight *begin(__u64 key, __u32 kind, __u64 cgid)
+static __always_inline struct inflight *begin(__u64 key, __u32 kind, __u64 cgid, __u32 root)
 {
     __u32 zero = 0;
     struct inflight *blank_entry = bpf_map_lookup_elem(&blank, &zero);
@@ -161,6 +222,7 @@ static __always_inline struct inflight *begin(__u64 key, __u32 kind, __u64 cgid)
     f->ev.pid = bpf_get_current_pid_tgid() >> 32;
     f->ev.ts = bpf_ktime_get_ns();
     f->ev.cgroup = cgid;
+    f->ev.lineage_root = root;
     bpf_get_current_comm(f->ev.comm, sizeof(f->ev.comm));
     return f;
 }
@@ -276,6 +338,7 @@ static __always_inline void emit_chunks(const struct inflight *f, long ret, __u3
             c->pid = f->ev.pid;
             c->exec_ts = f->ev.ts;
             c->cgroup = f->ev.cgroup;
+            c->lineage_root = f->ev.lineage_root;
             c->ret = ret;
             c->ppid = ppid;
             c->arg = i;
@@ -294,11 +357,11 @@ static __noinline int handle_execve(unsigned long arg0, unsigned long arg1)
     __u64 cgid = bpf_get_current_cgroup_id();
     struct inflight *f;
     const char *const *argv;
-    __u32 n = 0, cont = 0, fail = 0;
+    __u32 n = 0, cont = 0, fail = 0, root;
 
-    if (!wanted(cgid))
+    if (!watched_root(cgid, bpf_get_current_pid_tgid() >> 32, &root))
         return 0;
-    f = begin(exec_key(), AP_EV_EXECVE, cgid);
+    f = begin(exec_key(), AP_EV_EXECVE, cgid, root);
     dbg("ap enter execve pid_tgid=%llx state=%d", bpf_get_current_pid_tgid(), f != NULL);
     if (!f)
         return 0;
@@ -395,12 +458,13 @@ static __noinline int handle_connect(unsigned long arg1)
     const void *uaddr = (const void *)arg1;
     __u16 family = 0;
     struct inflight *f;
+    __u32 root;
 
-    if (!wanted(cgid))
+    if (!watched_root(cgid, bpf_get_current_pid_tgid() >> 32, &root))
         return 0;
     if (bpf_probe_read_user(&family, sizeof(family), uaddr) || family != AF_UNIX_FAMILY)
         return 0;
-    f = begin(thread_key(), AP_EV_CONNECT, cgid);
+    f = begin(thread_key(), AP_EV_CONNECT, cgid, root);
     if (!f)
         return 0;
     /* sun_path follows the 2-byte sun_family */
@@ -424,10 +488,11 @@ static __noinline int handle_mount(unsigned long arg0, unsigned long arg1, unsig
 {
     __u64 cgid = bpf_get_current_cgroup_id();
     struct inflight *f;
+    __u32 root;
 
-    if (!wanted(cgid))
+    if (!watched_root(cgid, bpf_get_current_pid_tgid() >> 32, &root))
         return 0;
-    f = begin(thread_key(), AP_EV_MOUNT, cgid);
+    f = begin(thread_key(), AP_EV_MOUNT, cgid, root);
     if (!f)
         return 0;
     bpf_probe_read_user_str(f->ev.path, sizeof(f->ev.path), (const void *)arg0);
@@ -501,17 +566,123 @@ int on_sys_exit(struct bpf_raw_tracepoint_args *ctx)
     return 0;
 }
 
+/* ---- Process ancestry -----------------------------------------------------------------
+ * sched_process_fork adds a child of a watched process to `procs`, sched_process_exit
+ * removes it. Threads (same tgid as their parent) are ignored. Both also write a record. */
+
+struct proc_ev {
+    __u32 kind, pid, ppid, root, status;
+    __u64 cgid;
+};
+
+static __noinline void emit_proc_event(const struct proc_ev *pe)
+{
+    struct ap_event *e = bpf_ringbuf_reserve(&events, __builtin_offsetof(struct ap_event, argv), 0);
+
+    if (!e) {
+        count_drop(AP_DROP_RINGBUF);
+        return;
+    }
+    e->kind = pe->kind;
+    e->pid = pe->pid;
+    e->ts = bpf_ktime_get_ns();
+    e->cgroup = pe->cgid;
+    e->flags = 0;
+    e->ret = pe->kind == AP_EV_EXIT ? (long long)((pe->status >> 8) & 0xff) : 0;
+    e->ppid = pe->ppid;
+    e->argc = 0;
+    e->cont = 0;
+    e->truncated = 0;
+    e->blocked = 0;
+    e->lineage_root = pe->root;
+    e->exit_code = pe->status;
+    e->path[0] = 0;
+    e->dest[0] = 0;
+    bpf_get_current_comm(e->comm, sizeof(e->comm));   /* fork: the child inherits the parent's name */
+    bpf_ringbuf_submit(e, 0);
+}
+
+SEC("tp_btf/sched_process_fork")
+int BPF_PROG(on_fork, struct task_struct *parent, struct task_struct *child)
+{
+    __u32 ptgid = BPF_CORE_READ(parent, tgid);
+    __u32 ctgid = BPF_CORE_READ(child, tgid);
+    __u64 cgid = bpf_get_current_cgroup_id();   /* the forking task: the child starts in its cgroup */
+    struct ap_proc info = {};
+    struct proc_ev pe = {};
+    __u32 root;
+
+    if (ptgid == ctgid || !target_id() || !watched_root(cgid, ptgid, &root))
+        return 0;
+    info.ppid = ptgid;
+    info.root = root;
+    info.cgroup = cgid;
+    info.start_ts = bpf_ktime_get_ns();
+    bpf_map_update_elem(&procs, &ctgid, &info, BPF_ANY);
+    pe.kind = AP_EV_FORK;
+    pe.pid = ctgid;
+    pe.ppid = ptgid;
+    pe.root = root;
+    pe.cgid = cgid;
+    emit_proc_event(&pe);
+    return 0;
+}
+
+SEC("tp_btf/sched_process_exit")
+int BPF_PROG(on_exit, struct task_struct *task, bool group_dead)
+{
+    __u32 tgid = BPF_CORE_READ(task, tgid);
+    __u32 ppid = BPF_CORE_READ(task, real_parent, tgid);
+    __u32 status = BPF_CORE_READ(task, exit_code);
+    __u64 cgid = bpf_get_current_cgroup_id();
+    struct proc_ev pe = {};
+    __u32 root;
+
+    if (!group_dead || !target_id() || !watched_root(cgid, tgid, &root))
+        return 0;
+    pe.kind = AP_EV_EXIT;
+    pe.pid = tgid;
+    pe.ppid = ppid;
+    pe.root = root;
+    pe.status = status;
+    pe.cgid = cgid;
+    emit_proc_event(&pe);
+    bpf_map_delete_elem(&procs, &tgid);
+    return 0;
+}
+
 /* ---- BPF-LSM enforcement ------------------------------------------------------------
  * The raw tracepoints above only observe. These hooks run inside the kernel's permission
  * checks, so a denial lands before the call does anything. */
 
 #define EPERM 1
 
+/* Host daemons that a stale or mistaken ancestry entry must never get blocked. */
+static __always_inline int is_host_daemon(const char *comm)
+{
+    return !__builtin_memcmp(comm, "dockerd", 7) || !__builtin_memcmp(comm, "containerd", 10) ||
+           !__builtin_memcmp(comm, "systemd", 7);
+}
+
+/* The AP_RULE_* bits that apply to the calling task: the target container's rules, for
+ * the target, its siblings, and every descendant of a watched process. A descendant that
+ * lives outside the watched cgroups is exempt when it is one of the host daemons. */
 static __always_inline __u32 rules_for_current(void)
 {
     __u64 cgid = bpf_get_current_cgroup_id();
-    __u32 *rules = bpf_map_lookup_elem(&block_rules, &cgid);
+    __u64 target = target_id();
+    __u32 root;
+    __u32 *rules;
+    char comm[16];
 
+    if (!target || !watched_root(cgid, bpf_get_current_pid_tgid() >> 32, &root))
+        return 0;
+    if (!in_watched_cgroup(cgid)) {
+        bpf_get_current_comm(comm, sizeof(comm));
+        if (is_host_daemon(comm))
+            return 0;
+    }
+    rules = bpf_map_lookup_elem(&block_rules, &target);
     return rules ? *rules : 0;
 }
 
