@@ -11,6 +11,14 @@ It records three kinds of event:
 - **connect:** a process connected to an AF_UNIX socket, such as `/var/run/docker.sock`.
 - **mount:** a mount call, with the device, the target directory, and the flags.
 
+Two more record types describe the process tree, only when a cgroup id is given:
+
+- **fork:** a watched process created a child (`pid` is the child, `ppid` the parent).
+- **exit:** a watched process ended, with `exit_code` and `signal`.
+
+Every record also has `"lineage_root"`: the tgid of the watched process it descends from
+(`0` when no cgroup id is given and nothing is tracked). Existing fields are unchanged.
+
 Every record has a `cgroup` field (the cgroup-v2 id of the calling task). The monitor
 filters on it, so events can be tied to one container.
 
@@ -39,16 +47,68 @@ To get a container's cgroup id:
 CG=$(stat -c %i /sys/fs/cgroup/system.slice/docker-<full container id>.scope)
 ```
 
+## Following what the agent spawns
+
+With a cgroup id, a process is *watched* when its cgroup is the target, when its parent is
+watched (the `procs` map, kept by the `sched_process_fork` / `sched_process_exit`
+tracepoints), or when its cgroup is in the `sibling_cgroups` map. So children that end up
+in another cgroup are still reported. `lineage_root` is the topmost watched process the
+sensor saw: the process itself if it was already running when the collector started.
+
+A container created through the Docker socket is made by dockerd, so ancestry cannot link
+it. `agentproctor/siblings.py` does, from user space: after a watched process connects to
+the Docker socket it watches `docker events`, and a container that starts within
+`--window` seconds (default 10) gets its cgroup id written into `sibling_cgroups`. Start the
+collector with the map pinned, and give the same path to the follower:
+
+```
+sudo ./collect --siblings-map /sys/fs/bpf/ap_siblings $CG
+```
+
+`agentproctor.siblings` tags the stream (`"sibling_of": <agent container id>`), and
+`python3 -m agentproctor.live --follow-docker --siblings-map PATH` does the same in the
+monitor. Siblings are capped (`--max-siblings`, default 8) and expire (`--ttl` /
+`--sibling-ttl`, default 900 s; the expiry is stored in the map, so the kernel stops
+watching even if the follower dies). Any container that starts inside the window is linked,
+whoever created it, so keep the window short. A sibling is only watched from the moment it
+is linked, so its first few milliseconds are missed.
+
+Offline check of the linking logic: `python3 -m agentproctor.siblings --selftest`.
+
+### Repro (throwaway containers only)
+
+```
+docker run -d --rm --name ap-agent -v /var/run/docker.sock:/var/run/docker.sock docker:cli sleep 900
+ID=$(docker inspect -f '{{.Id}}' ap-agent)
+CG=$(stat -c %i /sys/fs/cgroup/system.slice/docker-$ID.scope)
+# repo root; the collector and the follower both need root
+sudo sh -c "./collector/collect --siblings-map /sys/fs/bpf/ap_siblings $CG 2>> /tmp/ap.err \
+  | python3 -m agentproctor.siblings --container $ID --siblings-map /sys/fs/bpf/ap_siblings \
+  > /tmp/ap.jsonl 2>> /tmp/ap.err"
+# in another terminal:
+docker exec ap-agent docker run -d --name ap-sibling --privileged alpine sleep 600
+docker exec ap-sibling sh -c 'echo from-sibling'
+```
+
+Expected: records of `ap-sibling`'s cgroup carry `"sibling_of":"<agent id>"`; the agent's
+own records carry no `sibling_of`; a container started outside the window never appears.
+Add `--enforce --rules mount` to the collector and `docker exec ap-sibling mount -t tmpfs
+none /mnt` fails with EPERM and a `"blocked":true` record. (`--rules mount` leaves the
+Docker socket open so the agent can still create the sibling.)
+
 ## Enforcement (optional, off by default)
 
 ```
 sudo ./collect --enforce <cgroup-id>                    # deny docker.sock connects and mounts
 sudo ./collect --enforce --block-nsenter <cgroup-id>    # also deny executing nsenter
+sudo ./collect --enforce --rules mount <cgroup-id>      # exactly these rules (docker-sock,mount,nsenter)
 ```
 
 Three BPF-LSM hooks (`socket_connect`, `sb_mount`, `bprm_check_security`) return `-EPERM`
 before the call runs. They look the caller's cgroup id up in the `block_rules` map, so only
-the named container is affected. `--enforce` requires a cgroup id (it refuses to run
+the named container, its linked sibling containers, and the descendants of its processes
+are affected (a descendant outside those cgroups that is `dockerd`, `containerd` or `systemd`
+is never blocked). `--enforce` requires a cgroup id (it refuses to run
 host-wide) and a kernel with `bpf` in `/sys/kernel/security/lsm`. Without `--enforce` the
 hooks are not even loaded.
 

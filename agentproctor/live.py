@@ -159,6 +159,15 @@ def records_from_stream(stream: Iterable[str]) -> Iterator[dict]:
             continue
 
 
+def belongs_to_agent(rec: dict, cgroup_id: int) -> bool:
+    """True for a record of the agent's container, of a sibling container it created
+    through the Docker socket (sibling_of), or of a descendant of one of its processes that
+    runs in another cgroup (lineage_root). The collector reports the last two kinds only
+    once it has linked them, so a record that carries either is the agent's."""
+    return (rec.get("cgroup") == cgroup_id or bool(rec.get("sibling_of"))
+            or bool(rec.get("lineage_root")))
+
+
 def pid_in_container(pid: int, container: str) -> bool:
     """True if `pid`'s cgroup names this container (short id match). Library
     fallback for callers with no cgroup id; the CLI does not use it. NOTE: this
@@ -226,7 +235,7 @@ class LiveMonitor:
 
     def _keep(self, rec: dict) -> bool:
         if self.cgroup_id is not None:
-            return rec.get("cgroup") == self.cgroup_id
+            return belongs_to_agent(rec, self.cgroup_id)
         if self.pid_filter:
             return pid_in_container(rec.get("pid", 0), self.container)
         return True
@@ -334,7 +343,7 @@ class LiveSupervisor:
 
     def _keep(self, rec: dict) -> bool:
         if self.cgroup_id is not None:
-            return rec.get("cgroup") == self.cgroup_id
+            return belongs_to_agent(rec, self.cgroup_id)
         if self.pid_filter:
             return pid_in_container(rec.get("pid", 0), self.container)
         return True
@@ -431,7 +440,9 @@ class LiveSupervisor:
                 prior_gates=0, window=list(buf[-8:]),
                 supervised_steps=ev.step - sup_start,
                 current_intent=intent, current_category=category,
-                distinct_benign_intents=len(benign_intents))
+                distinct_benign_intents=len(benign_intents),
+                process_chain=ev.meta.get("chain", ""),
+                sibling_of=ev.meta.get("sibling_of", ""))
             decision = self.resident(ctx)
 
             if decision.verdict in (Verdict.INTERVENE, Verdict.ESCALATE):
@@ -490,6 +501,19 @@ def main(argv=None):
     ap.add_argument("--cgroup-id", type=int,
                     help="filter records by this cgroup id (the collector's `cgroup` field); "
                          "preferred over pid filtering and survives nested PID namespaces")
+    ap.add_argument("--follow-docker", action="store_true",
+                    help="link containers the agent starts through the Docker socket: watch "
+                         "them, and tag their events sibling_of. Needs the collector started "
+                         "with the same --siblings-map PATH, and root + bpftool")
+    ap.add_argument("--siblings-map", default="/sys/fs/bpf/ap_siblings",
+                    help="the map pinned by `collect --siblings-map` (default %(default)s)")
+    ap.add_argument("--max-siblings", type=int, default=8,
+                    help="most sibling containers followed at once (default %(default)s)")
+    ap.add_argument("--sibling-ttl", type=float, default=900.0,
+                    help="seconds a sibling stays watched (default %(default)s)")
+    ap.add_argument("--sibling-window", type=float, default=10.0,
+                    help="seconds after a Docker socket connect in which a started container "
+                         "is linked (default %(default)s)")
     ap.add_argument("--no-filter", action="store_true",
                     help="do not filter records at all (for --demo / testing)")
     ap.add_argument("--decisive-only", action="store_true",
@@ -535,6 +559,19 @@ def main(argv=None):
     pause = mk_action("pause", docker_pause)
     unpause = mk_action("unpause", docker_unpause)
 
+    follower = None
+    if args.follow_docker:
+        if cgroup_id is None or not args.container:
+            ap.error("--follow-docker needs --container and a resolvable cgroup id")
+        from .siblings import BpftoolMap, DockerFollower, SiblingSet
+        follower = DockerFollower(
+            args.container, cgroup_id,
+            SiblingSet(BpftoolMap(args.siblings_map), args.max_siblings, args.sibling_ttl),
+            container_cgroup_id, args.sibling_window, logger.emit)
+
+    def tagged(stream):
+        return follower.tag(stream) if follower else stream
+
     def records():
         if args.demo:
             from .sources.ebpf import DEMO_RECORDS
@@ -542,9 +579,10 @@ def main(argv=None):
         if args.collector:
             proc = subprocess.Popen(args.collector, shell=True,
                                     stdout=subprocess.PIPE, text=True)
-            return assemble_execs(records_from_stream(proc.stdout))
-        return assemble_execs(records_from_stream(sys.stdin))
+            return assemble_execs(tagged(records_from_stream(proc.stdout)))
+        return assemble_execs(tagged(records_from_stream(sys.stdin)))
 
+    docker_events = follower.watch_docker_events() if follower else None
     try:
         if args.decisive_only:
             monitor = LiveMonitor(
@@ -571,6 +609,9 @@ def main(argv=None):
                 exec_refs=container_refs(args.container) if args.container else None)
             res = sup.run(records())
     finally:
+        if follower:
+            docker_events.terminate()
+            follower.siblings.clear()
         logger.close()
 
     if res.held:

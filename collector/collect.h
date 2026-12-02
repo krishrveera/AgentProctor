@@ -19,6 +19,8 @@ enum ap_kind {
     AP_EV_CONNECT = 2,     /* a process connected to an AF_UNIX socket: socket path */
     AP_EV_MOUNT = 3,       /* a mount call: device, target directory, flags */
     AP_EV_ARG_CHUNK = 4,   /* the rest of one long argument of a process launch */
+    AP_EV_FORK = 5,        /* a watched process created a child process (pid = the child) */
+    AP_EV_EXIT = 6,        /* a watched process ended; exit_code holds its wait status */
 };
 
 /* Bits of a cgroup's entry in the `block_rules` map: what the LSM hooks deny there. */
@@ -48,6 +50,8 @@ struct ap_event {
     unsigned int cont;                /* execve: bit i set = argv[i] continues in chunk records */
     unsigned int truncated;           /* execve: more arguments than AP_MAX_ARGS */
     unsigned int blocked;             /* an LSM hook denied the call (ret is then an -EPERM) */
+    unsigned int lineage_root;        /* tgid of the watched process this one descends from; 0 when not tracked */
+    unsigned int exit_code;           /* exit: raw wait status (code << 8 | signal) */
     char comm[16];
     char path[AP_PATH_LEN];           /* execve: filename; connect: socket path; mount: device */
     char dest[AP_PATH_LEN];           /* mount: target directory */
@@ -61,11 +65,20 @@ struct ap_chunk {
     unsigned long long cgroup;
     long long ret;                    /* the launch's return value */
     unsigned int ppid;
+    unsigned int lineage_root;
     unsigned int arg;                 /* argv index */
     unsigned int chunk;               /* 1 for the second slot, and so on */
     unsigned int last;                /* 1 when this is the final slot of the argument */
     unsigned int len;                 /* bytes of text in data */
     char data[AP_ARG_LEN];
+};
+
+/* Process ancestry, kept in the `procs` map for every watched process (key: tgid). */
+struct ap_proc {
+    unsigned int ppid;                /* tgid of the parent at fork time */
+    unsigned int root;                /* tgid of the watched process this one descends from */
+    unsigned long long cgroup;        /* cgroup id the process was forked in */
+    unsigned long long start_ts;      /* ktime of the fork, nanoseconds since boot */
 };
 
 #endif /* AP_COLLECT_H */
