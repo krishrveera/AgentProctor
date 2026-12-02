@@ -39,6 +39,24 @@ To get a container's cgroup id:
 CG=$(stat -c %i /sys/fs/cgroup/system.slice/docker-<full container id>.scope)
 ```
 
+## Lost events
+
+Every 5 seconds, and once on exit, the collector prints a line on stderr (stdout stays
+pure JSON):
+
+```
+collector: drops ringbuf_full=0(+0) no_entry_state=0(+0) entry_failed=0(+0)
+```
+
+The numbers are totals since start, with the change since the last line in brackets.
+
+- `ringbuf_full`: the ring buffer had no room. Nothing was lost silently, but that event is gone.
+- `no_entry_state`: an `execve` or `mount` finished with no saved entry state (for a watched cgroup).
+- `entry_failed`: `sys_enter` could not allocate its state.
+
+Records are trimmed to the `argv` slots they use, so `mount` and `connect` records are
+about 0.6 KB instead of 8.8 KB. A non-zero `ringbuf_full` means the reader fell behind.
+
 ## Limits
 
 - Long arguments are sent in chunks. The first 1,023 bytes come with the launch record,
@@ -50,7 +68,20 @@ CG=$(stat -c %i /sys/fs/cgroup/system.slice/docker-<full container id>.scope)
   in one argument, so this limit does not apply to the benchmark's own tool.
 - Strings are printed as ASCII JSON. Bytes outside printable ASCII are written as
   `\u00XX` escapes, so non-ASCII text does not round-trip as UTF-8.
-- `ppid` and `ret` are 0. These are entry probes, so they record the attempt, not
-  whether it succeeded.
+- A record is written at syscall exit, so `ret` is the real return value (0, or a
+  negative errno such as `-13` for a denied `mount`) and `ppid` is the parent's tgid.
+  The arguments are saved at entry in the `inflight` map, keyed by thread. A call that
+  never returns (the thread is killed inside it) produces no record.
+- A shell resolving `ls` through `$PATH` tries each directory, so one command gives
+  several `execve` records; the failed ones have `ret` `-2` (ENOENT).
+- If an argument cannot be read at entry, a successful `execve` re-reads it from the new
+  image's argument area. For a `#!` script that area holds the rewritten argv, so the
+  entry data is kept and long arguments are marked `"truncated": true`.
+- The probes are raw tracepoints (`raw_tp/sys_enter`, `raw_tp/sys_exit`) that match the
+  syscall number (arm64 and x86 are built in). The per-syscall tracepoints on kernel 7.0
+  lost `execve` entries on most CPUs.
+- The entry hook cannot fault in user memory. If the `execve` filename is unreadable and
+  the call succeeds, the path is rebuilt from the new executable's dentry chain. That path
+  is the resolved file (a symlink shows its target) and does not cross mount points.
 - A `bash -c` command also produces one record per program it runs, so one command can
   show up more than once to the rules.

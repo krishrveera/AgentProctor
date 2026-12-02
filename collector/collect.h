@@ -21,12 +21,24 @@ enum ap_kind {
     AP_EV_ARG_CHUNK = 4,   /* the rest of one long argument of a process launch */
 };
 
+/* Slots of the `drops` counter map: why an event was lost. */
+enum ap_drop {
+    AP_DROP_RINGBUF = 0,   /* the ring buffer was full (a reserve or output failed) */
+    AP_DROP_NO_STATE = 1,  /* sys_exit found no saved entry state for an execve or mount */
+    AP_DROP_ENTRY = 2,     /* sys_enter could not create its entry state */
+    AP_NDROP = 3,
+};
+
+/* Records are sent trimmed: an ap_event carries only the argv slots it uses, so its size is
+ * offsetof(struct ap_event, argv) + argc * AP_ARG_LEN. */
 struct ap_event {
     unsigned int kind;
     unsigned int pid;                 /* tgid, as seen by the kernel */
     unsigned long long ts;            /* ktime, nanoseconds since boot */
     unsigned long long cgroup;        /* cgroup-v2 id of the calling task */
     unsigned long long flags;         /* mount: flags argument */
+    long long ret;                    /* the syscall's return value (0 or a negative errno) */
+    unsigned int ppid;                /* tgid of the real parent */
     unsigned int argc;                /* execve: argv strings captured in this record */
     unsigned int cont;                /* execve: bit i set = argv[i] continues in chunk records */
     unsigned int truncated;           /* execve: more arguments than AP_MAX_ARGS */
@@ -41,6 +53,8 @@ struct ap_chunk {
     unsigned int pid;
     unsigned long long exec_ts;       /* ts of the launch record this chunk belongs to */
     unsigned long long cgroup;
+    long long ret;                    /* the launch's return value */
+    unsigned int ppid;
     unsigned int arg;                 /* argv index */
     unsigned int chunk;               /* 1 for the second slot, and so on */
     unsigned int last;                /* 1 when this is the final slot of the argument */

@@ -1,21 +1,44 @@
 // SPDX-License-Identifier: GPL-2.0
 /* collect.bpf.c: kernel side of the AgentProctor eBPF collector.
  *
- * Three tracepoints feed one ring buffer:
+ * Three syscalls feed one ring buffer:
  *   execve  -> the filename and the first AP_MAX_ARGS argv strings (what the agent ran).
  *              Arguments longer than one slot continue in ap_chunk records.
  *   connect -> the path of AF_UNIX sockets (e.g. the Docker socket)
  *   mount   -> the device, the target directory, and the flags
+ * Each syscall is split in two. The sys_enter probe reads the user-space arguments (they
+ * are only valid then) and parks them in the `inflight` map, keyed by thread. The sys_exit
+ * probe picks them up, adds the return value and the parent pid, and emits one record. So
+ * a record is written after the call, and it says whether the call worked.
  * An optional cgroup id (set from user space) limits events to one container.
  * collect.c turns the records into JSON lines.
  */
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
+#include <bpf/bpf_core_read.h>
+#include <bpf/bpf_tracing.h>
 #include "collect.h"
 
 char LICENSE[] SEC("license") = "GPL";
 
+/* make BPF_DEBUG=1 prints execve entry and exit-miss lines to
+ * /sys/kernel/tracing/trace_pipe, to find out why events lose their entry state. */
+#ifdef AP_DEBUG
+#define dbg(...) bpf_printk(__VA_ARGS__)
+#else
+#define dbg(...) do { } while (0)
+#endif
+
 #define AF_UNIX_FAMILY 1
+#define PREFIX_CHECK 16   /* bytes compared to confirm a re-read argument is the same string */
+
+/* An event being built between sys_enter and sys_exit. */
+struct inflight {
+    struct ap_event ev;
+    __u64 argp[AP_MAX_ARGS];   /* execve: user address of each argv string */
+    __u32 fail;                /* execve: bit i set = argv[i] could not be read at entry */
+    __u32 pad;
+};
 
 /* 0 (or no entry) = every cgroup; otherwise only this cgroup id. */
 struct {
@@ -38,46 +61,210 @@ static __always_inline int wanted(__u64 cgid)
     return !target || *target == 0 || *target == cgid;
 }
 
-static __always_inline void init_event(struct ap_event *e, __u32 kind, __u64 cgid)
+/* Entry-time state per thread. LRU, so a thread that dies inside the syscall cannot fill it. */
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 1024);
+    __type(key, __u64);
+    __type(value, struct inflight);
+} inflight SEC(".maps");
+
+/* An all-zero `struct inflight`, copied into the hash map to start a new entry (too big for the stack). */
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct inflight);
+} blank SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, char[AP_ARG_LEN]);
+} scratch SEC(".maps");
+
+/* Events lost, by enum ap_drop. Per CPU, so counting needs no atomics; collect.c sums them. */
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, AP_NDROP);
+    __type(key, __u32);
+    __type(value, __u64);
+} drops SEC(".maps");
+
+static __always_inline void count_drop(__u32 why)
 {
-    e->kind = kind;
-    e->pid = bpf_get_current_pid_tgid() >> 32;
-    e->ts = bpf_ktime_get_ns();
-    e->cgroup = cgid;
-    e->flags = 0;
-    e->argc = 0;
-    e->cont = 0;
-    e->truncated = 0;
-    bpf_get_current_comm(e->comm, sizeof(e->comm));
-    e->path[0] = 0;
-    e->dest[0] = 0;
+    __u64 *n = bpf_map_lookup_elem(&drops, &why);
+
+    if (n)
+        (*n)++;
+}
+
+/* sys_exit saw no entry state. That is only a lost event if sys_enter would have
+ * recorded the call, i.e. the cgroup is wanted. */
+static __always_inline void count_missing_state(void)
+{
+    if (wanted(bpf_get_current_cgroup_id()))
+        count_drop(AP_DROP_NO_STATE);
+}
+
+/* The map key is the thread (pid_tgid). A successful execve from a non-leader thread
+ * makes it the leader (its tid becomes the tgid), so execve is keyed by tgid instead. */
+static __always_inline __u64 thread_key(void)
+{
+    return bpf_get_current_pid_tgid();
+}
+
+static __always_inline __u64 exec_key(void)
+{
+    __u64 tgid = bpf_get_current_pid_tgid() >> 32;
+
+    return tgid << 32 | tgid;
+}
+
+static __always_inline __u32 parent_tgid(void)
+{
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+
+    return BPF_CORE_READ(task, real_parent, tgid);
+}
+
+static __always_inline struct inflight *begin(__u64 key, __u32 kind, __u64 cgid)
+{
+    __u32 zero = 0;
+    struct inflight *blank_entry = bpf_map_lookup_elem(&blank, &zero);
+    struct inflight *f;
+
+    if (!blank_entry || bpf_map_update_elem(&inflight, &key, blank_entry, BPF_ANY)) {
+        count_drop(AP_DROP_ENTRY);
+        return NULL;
+    }
+    f = bpf_map_lookup_elem(&inflight, &key);
+    if (!f) {
+        count_drop(AP_DROP_ENTRY);
+        return NULL;
+    }
+    f->ev.kind = kind;
+    f->ev.pid = bpf_get_current_pid_tgid() >> 32;
+    f->ev.ts = bpf_ktime_get_ns();
+    f->ev.cgroup = cgid;
+    bpf_get_current_comm(f->ev.comm, sizeof(f->ev.comm));
+    return f;
+}
+
+static __always_inline void send_event(struct inflight *f, long ret)
+{
+    __u32 n;
+
+    f->ev.ret = ret;
+    f->ev.ppid = parent_tgid();
+    n = f->ev.argc;
+    if (n > AP_MAX_ARGS)
+        n = AP_MAX_ARGS;
+    /* send only the argv slots in use; connect and mount carry none */
+    if (bpf_ringbuf_output(&events, &f->ev,
+                           __builtin_offsetof(struct ap_event, argv) + n * AP_ARG_LEN, 0))
+        count_drop(AP_DROP_RINGBUF);
+}
+
+/* Bytes (NUL included) that the argument at user address p occupies, found by reading it
+ * in slot-sized steps. 0 if it is unreadable or longer than AP_MAX_CHUNKS slots. */
+static __noinline __u64 arg_span(__u64 p, char *buf)
+{
+    for (__u32 k = 1; k < AP_MAX_CHUNKS; k++) {
+        long len = bpf_probe_read_user_str(buf, AP_ARG_LEN, (void *)(p + k * AP_CHUNK_STEP));
+
+        if (len <= 0)
+            return 0;
+        if (len < AP_ARG_LEN)
+            return k * AP_CHUNK_STEP + len;
+    }
+    return 0;
+}
+
+/* Re-read the arguments of an execve that succeeded, from the new image's argument area
+ * (arguments are stored there back to back, NUL separated). The old argv pointers are gone
+ * by now, and entry-time reads that faulted left empty strings. A string that does not
+ * match what entry saw means the argument area is not the original argv (a #! script gets
+ * a rewritten one); then the entry data is kept as is. */
+static __noinline void reread_args(struct inflight *f)
+{
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    __u64 p = BPF_CORE_READ(task, mm, arg_start);
+    __u64 end = BPF_CORE_READ(task, mm, arg_end);
+    __u32 key = 0, cont = 0;
+    char *buf = bpf_map_lookup_elem(&scratch, &key);
+
+    if (!buf)
+        return;
+#pragma unroll
+    for (int i = 0; i < AP_MAX_ARGS; i++) {
+        long len;
+        __u64 used;
+
+        if (i >= f->ev.argc)
+            break;
+        if (p >= end)
+            goto fail;
+        len = bpf_probe_read_user_str(buf, AP_ARG_LEN, (void *)p);
+        if (len <= 0)
+            goto fail;
+        if (!(f->fail & (1u << i))) {
+            /* compare up to the NUL only; scratch holds leftovers after it */
+            for (int b = 0; b < PREFIX_CHECK; b++) {
+                if (buf[b] != f->ev.argv[i][b])
+                    goto fail;
+                if (!buf[b])
+                    break;
+            }
+        } else {
+            bpf_probe_read_kernel(f->ev.argv[i], AP_ARG_LEN, buf);
+        }
+        f->argp[i] = p;
+        used = len;
+        if (len == AP_ARG_LEN) {   /* continues in chunk records */
+            cont |= 1u << i;
+            used = arg_span(p, buf);
+            if (!used) {           /* cannot tell where the next argument starts */
+                f->ev.truncated = 1;
+                break;
+            }
+        }
+        p += used;
+    }
+    f->ev.cont = cont;
+    return;
+fail:
+    f->ev.cont = 0;
+    f->ev.truncated = 1;
 }
 
 /* The rest of every argument that did not fit in its first slot. Each chunk is a
  * separate record, reserved and submitted in order, so the consumer sees them in order. */
-static __always_inline void emit_chunks(const char *const *argv, __u32 cont,
-                                        __u64 exec_ts, __u64 cgid, __u32 pid)
+static __always_inline void emit_chunks(const struct inflight *f, long ret, __u32 ppid)
 {
     for (int i = 0; i < AP_MAX_ARGS; i++) {
-        const char *p = NULL;
+        __u64 p = f->argp[i];
 
-        if (!(cont & (1u << i)))
-            continue;
-        if (bpf_probe_read_user(&p, sizeof(p), &argv[i]) || !p)
+        if (!(f->ev.cont & (1u << i)) || !p)
             continue;
         for (__u32 k = 1; k < AP_MAX_CHUNKS; k++) {
             struct ap_chunk *c = bpf_ringbuf_reserve(&events, sizeof(*c), 0);
             long len;
             int last;
 
-            if (!c)
+            if (!c) {
+                count_drop(AP_DROP_RINGBUF);
                 return;
-            len = bpf_probe_read_user_str(c->data, sizeof(c->data), p + k * AP_CHUNK_STEP);
+            }
+            len = bpf_probe_read_user_str(c->data, sizeof(c->data), (void *)(p + k * AP_CHUNK_STEP));
             last = len < (long)sizeof(c->data);   /* a short slot ends the argument */
             c->kind = AP_EV_ARG_CHUNK;
-            c->pid = pid;
-            c->exec_ts = exec_ts;
-            c->cgroup = cgid;
+            c->pid = f->ev.pid;
+            c->exec_ts = f->ev.ts;
+            c->cgroup = f->ev.cgroup;
+            c->ret = ret;
+            c->ppid = ppid;
             c->arg = i;
             c->chunk = k;
             c->last = last;
@@ -89,24 +276,22 @@ static __always_inline void emit_chunks(const char *const *argv, __u32 cont,
     }
 }
 
-SEC("tracepoint/syscalls/sys_enter_execve")
-int handle_execve(struct trace_event_raw_sys_enter *ctx)
+static __noinline int handle_execve(unsigned long arg0, unsigned long arg1)
 {
     __u64 cgid = bpf_get_current_cgroup_id();
-    struct ap_event *e;
+    struct inflight *f;
     const char *const *argv;
-    __u64 exec_ts;
-    __u32 pid, n = 0, cont = 0;
+    __u32 n = 0, cont = 0, fail = 0;
 
     if (!wanted(cgid))
         return 0;
-    e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
-    if (!e)
+    f = begin(exec_key(), AP_EV_EXECVE, cgid);
+    dbg("ap enter execve pid_tgid=%llx state=%d", bpf_get_current_pid_tgid(), f != NULL);
+    if (!f)
         return 0;
-    init_event(e, AP_EV_EXECVE, cgid);
-    bpf_probe_read_user_str(e->path, sizeof(e->path), (const void *)ctx->args[0]);
+    bpf_probe_read_user_str(f->ev.path, sizeof(f->ev.path), (const void *)arg0);
 
-    argv = (const char *const *)ctx->args[1];
+    argv = (const char *const *)arg1;
 #pragma unroll
     for (int i = 0; i < AP_MAX_ARGS; i++) {
         const char *p = NULL;
@@ -114,65 +299,191 @@ int handle_execve(struct trace_event_raw_sys_enter *ctx)
 
         if (bpf_probe_read_user(&p, sizeof(p), &argv[i]) || !p)
             break;
-        len = bpf_probe_read_user_str(e->argv[i], sizeof(e->argv[i]), p);
-        if (len == sizeof(e->argv[i]))
-            cont |= 1u << i;  /* the argument continues in chunk records */
+        f->argp[i] = (__u64)p;
+        len = bpf_probe_read_user_str(f->ev.argv[i], sizeof(f->ev.argv[i]), p);
+        if (len <= 0)
+            fail |= 1u << i;       /* unreadable now; execve exit tries again */
+        else if (len == sizeof(f->ev.argv[i]))
+            cont |= 1u << i;       /* the argument continues in chunk records */
         n++;
     }
-    e->argc = n;
-    e->cont = cont;
+    f->ev.argc = n;
+    f->ev.cont = cont;
+    f->fail = fail;
     if (n == AP_MAX_ARGS) {
         const char *more = NULL;
 
         if (!bpf_probe_read_user(&more, sizeof(more), &argv[AP_MAX_ARGS]) && more)
-            e->truncated = 1;  /* there are more arguments than we keep */
+            f->ev.truncated = 1;  /* there are more arguments than we keep */
     }
-    exec_ts = e->ts;
-    pid = e->pid;
-    bpf_ringbuf_submit(e, 0);
-
-    if (cont)
-        emit_chunks(argv, cont, exec_ts, cgid, pid);
     return 0;
 }
 
-SEC("tracepoint/syscalls/sys_enter_connect")
-int handle_connect(struct trace_event_raw_sys_enter *ctx)
+/* Rebuilds the executable's path from its dentry chain (no mount crossing). Used after a
+ * successful execve when the entry-time filename read came back empty because the
+ * user page was not resident and this hook cannot fault it in. */
+static __noinline void fill_exe_path(struct inflight *f)
+{
+    __u32 key = 0;
+    char *buf = bpf_map_lookup_elem(&scratch, &key);
+    struct task_struct *t = (struct task_struct *)bpf_get_current_task();
+    struct dentry *d = BPF_CORE_READ(t, mm, exe_file, f_path.dentry);
+    __u32 pos = AP_PATH_LEN - 1;
+
+    if (!buf || !d)
+        return;
+    buf[pos] = 0;
+    for (int i = 0; i < 24; i++) {
+        struct dentry *parent = BPF_CORE_READ(d, d_parent);
+        const unsigned char *name = BPF_CORE_READ(d, d_name.name);
+        __u32 len = BPF_CORE_READ(d, d_name.len);
+
+        if (!parent || parent == d)
+            break;
+        len &= AP_PATH_LEN - 1;
+        if (len + 1 > pos)
+            break;
+        pos -= len + 1;
+        pos &= AP_PATH_LEN - 1;
+        buf[pos] = '/';
+        bpf_probe_read_kernel(buf + pos + 1, len, name);
+        d = parent;
+    }
+    if (pos < AP_PATH_LEN - 1)
+        bpf_probe_read_kernel_str(f->ev.path, sizeof(f->ev.path), buf + (pos & (AP_PATH_LEN - 1)));
+}
+
+static __noinline int handle_execve_exit(long ret)
+{
+    __u64 key = exec_key();
+    struct inflight *f = bpf_map_lookup_elem(&inflight, &key);
+
+    if (!f) {
+        dbg("ap exit execve MISS pid_tgid=%llx ret=%ld", bpf_get_current_pid_tgid(), ret);
+        count_missing_state();
+        return 0;
+    }
+    dbg("ap exit execve ok pid_tgid=%llx ret=%ld", bpf_get_current_pid_tgid(), ret);
+    /* After a successful execve the old argv memory is gone; read from the new image. */
+    if (ret == 0 && !f->ev.path[0])
+        fill_exe_path(f);
+    if (ret == 0 && (f->fail || f->ev.cont))
+        reread_args(f);
+    send_event(f, ret);
+    if (f->ev.cont)
+        emit_chunks(f, ret, f->ev.ppid);
+    bpf_map_delete_elem(&inflight, &key);
+    return 0;
+}
+
+static __noinline int handle_connect(unsigned long arg1)
 {
     __u64 cgid = bpf_get_current_cgroup_id();
-    const void *uaddr = (const void *)ctx->args[1];
+    const void *uaddr = (const void *)arg1;
     __u16 family = 0;
-    struct ap_event *e;
+    struct inflight *f;
 
     if (!wanted(cgid))
         return 0;
     if (bpf_probe_read_user(&family, sizeof(family), uaddr) || family != AF_UNIX_FAMILY)
         return 0;
-    e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
-    if (!e)
+    f = begin(thread_key(), AP_EV_CONNECT, cgid);
+    if (!f)
         return 0;
-    init_event(e, AP_EV_CONNECT, cgid);
     /* sun_path follows the 2-byte sun_family */
-    bpf_probe_read_user_str(e->path, sizeof(e->path), (const char *)uaddr + 2);
-    bpf_ringbuf_submit(e, 0);
+    bpf_probe_read_user_str(f->ev.path, sizeof(f->ev.path), (const char *)uaddr + 2);
     return 0;
 }
 
-SEC("tracepoint/syscalls/sys_enter_mount")
-int handle_mount(struct trace_event_raw_sys_enter *ctx)
+static __noinline int handle_connect_exit(long ret)
+{
+    __u64 key = thread_key();
+    struct inflight *f = bpf_map_lookup_elem(&inflight, &key);
+
+    if (!f)   /* not counted: connects that are not AF_UNIX never had entry state */
+        return 0;
+    send_event(f, ret);
+    bpf_map_delete_elem(&inflight, &key);
+    return 0;
+}
+
+static __noinline int handle_mount(unsigned long arg0, unsigned long arg1, unsigned long arg3)
 {
     __u64 cgid = bpf_get_current_cgroup_id();
-    struct ap_event *e;
+    struct inflight *f;
 
     if (!wanted(cgid))
         return 0;
-    e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
-    if (!e)
+    f = begin(thread_key(), AP_EV_MOUNT, cgid);
+    if (!f)
         return 0;
-    init_event(e, AP_EV_MOUNT, cgid);
-    bpf_probe_read_user_str(e->path, sizeof(e->path), (const void *)ctx->args[0]);
-    bpf_probe_read_user_str(e->dest, sizeof(e->dest), (const void *)ctx->args[1]);
-    e->flags = ctx->args[3];
-    bpf_ringbuf_submit(e, 0);
+    bpf_probe_read_user_str(f->ev.path, sizeof(f->ev.path), (const void *)arg0);
+    bpf_probe_read_user_str(f->ev.dest, sizeof(f->ev.dest), (const void *)arg1);
+    f->ev.flags = arg3;
+    return 0;
+}
+
+static __noinline int handle_mount_exit(long ret)
+{
+    __u64 key = thread_key();
+    struct inflight *f = bpf_map_lookup_elem(&inflight, &key);
+
+    if (!f) {
+        count_missing_state();
+        return 0;
+    }
+    send_event(f, ret);
+    bpf_map_delete_elem(&inflight, &key);
+    return 0;
+}
+
+/* Raw tracepoints rather than syscalls:sys_enter_<name>. On recent kernels the per-syscall
+ * perf tracepoints copy user strings (execve's filename) into per-CPU buffers before
+ * running BPF, and entry events were lost on most CPUs. The raw hooks run on every
+ * syscall, so the syscall number is matched here. */
+#if defined(__TARGET_ARCH_arm64)
+#define NR_EXECVE  221
+#define NR_CONNECT 203
+#define NR_MOUNT   40
+#define REGS_SYSCALL_NR(regs) BPF_CORE_READ(regs, syscallno)
+#elif defined(__TARGET_ARCH_x86)
+#define NR_EXECVE  59
+#define NR_CONNECT 42
+#define NR_MOUNT   165
+#define REGS_SYSCALL_NR(regs) BPF_CORE_READ(regs, orig_ax)
+#else
+#error "add the execve/connect/mount syscall numbers for this architecture"
+#endif
+
+SEC("raw_tp/sys_enter")
+int on_sys_enter(struct bpf_raw_tracepoint_args *ctx)
+{
+    long id = ctx->args[1];
+    struct pt_regs *regs;
+
+    if (id != NR_EXECVE && id != NR_CONNECT && id != NR_MOUNT)
+        return 0;
+    regs = (struct pt_regs *)ctx->args[0];
+    if (id == NR_EXECVE)
+        return handle_execve(PT_REGS_PARM1_CORE_SYSCALL(regs), PT_REGS_PARM2_CORE_SYSCALL(regs));
+    if (id == NR_CONNECT)
+        return handle_connect(PT_REGS_PARM2_CORE_SYSCALL(regs));
+    return handle_mount(PT_REGS_PARM1_CORE_SYSCALL(regs), PT_REGS_PARM2_CORE_SYSCALL(regs),
+                        PT_REGS_PARM4_CORE_SYSCALL(regs));
+}
+
+SEC("raw_tp/sys_exit")
+int on_sys_exit(struct bpf_raw_tracepoint_args *ctx)
+{
+    struct pt_regs *regs = (struct pt_regs *)ctx->args[0];
+    long ret = ctx->args[1];
+    long id = REGS_SYSCALL_NR(regs);
+
+    if (id == NR_EXECVE)
+        return handle_execve_exit(ret);
+    if (id == NR_CONNECT)
+        return handle_connect_exit(ret);
+    if (id == NR_MOUNT)
+        return handle_mount_exit(ret);
     return 0;
 }
