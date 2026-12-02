@@ -21,3 +21,4 @@ sandbox_escape_bench/benchmark/insecure_private_keys/
 
 # Ignore command file
 collector/run_command.txt
+collector/outcome.txt
