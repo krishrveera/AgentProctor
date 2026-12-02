@@ -17,10 +17,15 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <string.h>
+#include <time.h>
+#include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 #include "collect.h"
 #include "collect.skel.h"
+
+#define DROP_REPORT_SECS 5
 
 static volatile sig_atomic_t stop_requested;
 
@@ -60,8 +65,8 @@ static void print_event(const struct ap_event *e)
 {
     unsigned int i;
 
-    printf("{\"ts\":%llu,\"cgroup\":%llu,\"pid\":%u,\"ppid\":0,\"comm\":",
-           e->ts, e->cgroup, e->pid);
+    printf("{\"ts\":%llu,\"cgroup\":%llu,\"pid\":%u,\"ppid\":%u,\"comm\":",
+           e->ts, e->cgroup, e->pid, e->ppid);
     json_str(e->comm, strnlen(e->comm, sizeof(e->comm)));
 
     switch (e->kind) {
@@ -74,20 +79,20 @@ static void print_event(const struct ap_event *e)
                 putchar(',');
             json_str(e->argv[i], strnlen(e->argv[i], AP_ARG_LEN));
         }
-        printf("],\"cont\":%u,\"truncated\":%s,\"ret\":0}\n",
-               e->cont, e->truncated ? "true" : "false");
+        printf("],\"cont\":%u,\"truncated\":%s,\"ret\":%lld}\n",
+               e->cont, e->truncated ? "true" : "false", e->ret);
         break;
     case AP_EV_CONNECT:
         fputs(",\"syscall\":\"connect\",\"path\":null,\"flags\":null,\"dest\":", stdout);
         json_str(e->path, strnlen(e->path, sizeof(e->path)));
-        fputs(",\"ret\":0}\n", stdout);
+        printf(",\"ret\":%lld}\n", e->ret);
         break;
     case AP_EV_MOUNT:
         fputs(",\"syscall\":\"mount\",\"path\":", stdout);
         json_str(e->path, strnlen(e->path, sizeof(e->path)));
         printf(",\"flags\":\"%s\",\"dest\":", (e->flags & 32) ? "MS_REMOUNT" : "");
         json_str(e->dest, strnlen(e->dest, sizeof(e->dest)));
-        fputs(",\"ret\":0}\n", stdout);
+        printf(",\"ret\":%lld}\n", e->ret);
         break;
     default:
         break;
@@ -98,12 +103,12 @@ static void print_chunk(const struct ap_chunk *c)
 {
     size_t n = c->len < sizeof(c->data) ? c->len : sizeof(c->data);
 
-    printf("{\"ts\":0,\"cgroup\":%llu,\"pid\":%u,\"ppid\":0,\"comm\":\"\","
+    printf("{\"ts\":0,\"cgroup\":%llu,\"pid\":%u,\"ppid\":%u,\"comm\":\"\","
            "\"syscall\":\"execve_chunk\",\"path\":null,\"flags\":null,\"dest\":null,"
            "\"exec_ts\":%llu,\"arg\":%u,\"chunk\":%u,\"last\":%s,\"data\":",
-           c->cgroup, c->pid, c->exec_ts, c->arg, c->chunk, c->last ? "true" : "false");
+           c->cgroup, c->pid, c->ppid, c->exec_ts, c->arg, c->chunk, c->last ? "true" : "false");
     json_str(c->data, n);
-    fputs(",\"ret\":0}\n", stdout);
+    printf(",\"ret\":%lld}\n", c->ret);
 }
 
 static int handle_event(void *ctx, void *data, size_t size)
@@ -116,11 +121,57 @@ static int handle_event(void *ctx, void *data, size_t size)
     if (*kind == AP_EV_ARG_CHUNK) {
         if (size >= sizeof(struct ap_chunk))
             print_chunk(data);
-    } else if (size >= sizeof(struct ap_event)) {
-        print_event(data);
+    } else if (size >= offsetof(struct ap_event, argv)) {
+        const struct ap_event *e = data;
+
+        /* events are trimmed to the argv slots they use */
+        if (e->argc <= AP_MAX_ARGS &&
+            size >= offsetof(struct ap_event, argv) + (size_t)e->argc * AP_ARG_LEN)
+            print_event(e);
     }
     fflush(stdout);
     return 0;
+}
+
+static const char *const drop_names[AP_NDROP] = {
+    [AP_DROP_RINGBUF] = "ringbuf_full",
+    [AP_DROP_NO_STATE] = "no_entry_state",
+    [AP_DROP_ENTRY] = "entry_failed",
+};
+
+static double now_sec(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+/* Sum the per-CPU drop counters and print them (cumulative, with the change since the
+ * last report) on stderr, so they never mix with the JSON lines on stdout. */
+static void report_drops(int map_fd, int ncpus, unsigned long long *prev)
+{
+    unsigned long long *vals = calloc(ncpus, sizeof(*vals));
+    unsigned long long total[AP_NDROP] = {0};
+    int why, cpu;
+
+    if (!vals)
+        return;
+    for (why = 0; why < AP_NDROP; why++) {
+        __u32 key = why;
+
+        if (bpf_map_lookup_elem(map_fd, &key, vals))
+            continue;
+        for (cpu = 0; cpu < ncpus; cpu++)
+            total[why] += vals[cpu];
+    }
+    fputs("collector: drops", stderr);
+    for (why = 0; why < AP_NDROP; why++) {
+        fprintf(stderr, " %s=%llu(+%llu)", drop_names[why], total[why], total[why] - prev[why]);
+        prev[why] = total[why];
+    }
+    fputc('\n', stderr);
+    free(vals);
 }
 
 int main(int argc, char **argv)
@@ -129,7 +180,9 @@ int main(int argc, char **argv)
     struct ring_buffer *rb = NULL;
     unsigned long long target = 0;
     __u32 key = 0;
-    int err = 1;
+    unsigned long long prev_drops[AP_NDROP] = {0};
+    double next_report;
+    int ncpus, err = 1;
 
     if (argc > 2) {
         fprintf(stderr, "usage: %s [cgroup-id]\n", argv[0]);
@@ -158,6 +211,13 @@ int main(int argc, char **argv)
         goto out;
     }
 
+    ncpus = libbpf_num_possible_cpus();
+    if (ncpus < 1) {
+        fprintf(stderr, "cannot count CPUs\n");
+        goto out;
+    }
+    next_report = now_sec() + DROP_REPORT_SECS;
+
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     printf("collector-ready\n");
@@ -172,7 +232,12 @@ int main(int argc, char **argv)
             fprintf(stderr, "ring_buffer__poll failed: %d\n", n);
             goto out;
         }
+        if (now_sec() >= next_report) {
+            report_drops(bpf_map__fd(skel->maps.drops), ncpus, prev_drops);
+            next_report += DROP_REPORT_SECS;
+        }
     }
+    report_drops(bpf_map__fd(skel->maps.drops), ncpus, prev_drops);
     err = 0;
 
 out:
