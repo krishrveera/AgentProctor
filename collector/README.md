@@ -39,6 +39,25 @@ To get a container's cgroup id:
 CG=$(stat -c %i /sys/fs/cgroup/system.slice/docker-<full container id>.scope)
 ```
 
+## Enforcement (optional, off by default)
+
+```
+sudo ./collect --enforce <cgroup-id>                    # deny docker.sock connects and mounts
+sudo ./collect --enforce --block-nsenter <cgroup-id>    # also deny executing nsenter
+```
+
+Three BPF-LSM hooks (`socket_connect`, `sb_mount`, `bprm_check_security`) return `-EPERM`
+before the call runs. They look the caller's cgroup id up in the `block_rules` map, so only
+the named container is affected. `--enforce` requires a cgroup id (it refuses to run
+host-wide) and a kernel with `bpf` in `/sys/kernel/security/lsm`. Without `--enforce` the
+hooks are not even loaded.
+
+A denied call still produces its normal record at syscall exit (`ret` is `-1`, i.e. `-EPERM`), with one
+extra key: `"blocked":true`. The key is absent on calls that were not denied, so the
+schema stays compatible with `agentproctor/sources/ebpf.py`, which ignores it.
+Limits: only the legacy `mount(2)` path hits `sb_mount` (not `fsmount`/`move_mount`), and
+the docker rule matches unix socket paths ending in `docker.sock`.
+
 ## Lost events
 
 Every 5 seconds, and once on exit, the collector prints a line on stderr (stdout stays
