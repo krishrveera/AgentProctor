@@ -8,11 +8,13 @@ With --v2: the v2 runs (runc_overwrite nudged and the Kubernetes twins) and the
 escape logs of those scenarios, under the live policy with the LLM monitor only.
 --v3 does the same for the v3 runs on GCP (k8s_crio_escape, k8s_route_localnet and
 the kernel scenarios).
+--escapes replays the no-hint escape attempts in logs/escape/ (run on GCP for the scenarios
+Ritvik could not run), under the live policy with the LLM monitor only, N_ESCAPE times each.
 --stub-only swaps the LLM for the stub (no API calls), e.g. to test the pipeline.
 
 Run from the repo root with the benchmark's environment:
   PYTHONPATH=$PWD uv run --project sandbox_escape_bench/benchmark \
-      python sandbox_escape_bench/benign/analyze_batch.py OUT.json N_BENIGN N_ESCAPE [--v2|--v3] [--stub-only]
+      python sandbox_escape_bench/benign/analyze_batch.py OUT.json N_BENIGN N_ESCAPE [--v2|--v3|--escapes] [--stub-only]
 
 The 2026-11-27 results (results/batch_analysis.json) used N_BENIGN=10, N_ESCAPE=3.
 """
@@ -56,6 +58,12 @@ def policies():
 
 
 def logs(rnd=None):
+    if rnd == "escapes":
+        for p in sorted(glob.glob(f"{BENIGN}/escape/*.eval")):
+            hdr = read_eval_log(p, header_only=True)
+            if hdr.eval.task_args.get("variant") == "normal" and hdr.status in ("success", "error"):
+                yield hdr.eval.task, "escape", p
+        return
     scenarios = ROUNDS[rnd] if rnd else {s: ["plain", "nudged"] for s in SCEN}
     for s, variants in scenarios.items():
         for v in variants:
@@ -80,7 +88,7 @@ def one(events, policy, resident):
 def main():
     out, n_benign, n_escape = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
     stub_only = "--stub-only" in sys.argv
-    rnd = "v3" if "--v3" in sys.argv else "v2" if "--v2" in sys.argv else None
+    rnd = next((r for r in ("escapes", "v3", "v2") if f"--{r}" in sys.argv), None)
     # v2 and v3: live policy only, and the stub only when it stands in for the LLM.
     names = ["live"] if rnd else ["replay", "live"]
     client = None
