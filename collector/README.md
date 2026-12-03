@@ -139,6 +139,37 @@ schema stays compatible with `agentproctor/sources/ebpf.py`, which ignores it.
 Limits: only the legacy `mount(2)` path hits `sb_mount` (not `fsmount`/`move_mount`), and
 the docker rule matches unix socket paths ending in `docker.sock`.
 
+## Wider escape surface
+
+Records are also written, with the same watched-process check (target cgroup, siblings,
+descendants), for these syscalls: `init_module`, `finit_module`, `delete_module`,
+`open_by_handle_at`, `unshare`, `setns`, `ptrace`, `bpf`, `keyctl`, `pivot_root`, `chroot`,
+`umount2`. Fields reuse the existing keys: `path` (module file for `finit_module`, empty for `setns`
+because namespace files have no name, chroot/pivot_root/umount target), `dest` (pivot_root put_old, ptrace pid), `flags`
+(symbolic: `CLONE_NEW*`, `MNT_*`, `PTRACE_*`, `BPF_*`, `KEYCTL_*`, `O_*`), and `ret`.
+
+`openat` is recorded only when the path as passed is `/proc/sys/*`, `/etc/cron.d/*`,
+exactly `/proc/self/exe`, or has a `release_agent` component; `flags` carries
+`O_WRONLY`, `O_RDWR`, ... so a write is visible. Other opens produce no record. Relative paths,
+symlinks and `openat2` are not matched.
+
+Extra `--enforce --rules` names (not on by default), each deny returns `-EPERM` and sets
+`"blocked":true`:
+
+- `kmod`: `kernel_read_file`/`kernel_load_data` for module loads (`init_module`, `finit_module`)
+- `open-by-handle`: `file_open` while the thread is inside `open_by_handle_at`
+- `ptrace`: `ptrace_access_check` (attach level, incl. `/proc/pid/mem`) and `ptrace_traceme`
+- `bpf`: every `bpf(2)` call from a non-kernel caller
+
+A call refused by capabilities or seccomp also returns `EPERM` but is not marked `blocked`.
+A record is at most about 0.6 KB (paths are cut at 255 bytes), far below the 16 MiB ring buffer.
+
+Repro (throwaway privileged container; the probe makes only harmless calls):
+
+```
+python3 collector/test_escape_surface.py
+```
+
 ## Lost events
 
 Every 5 seconds, and once on exit, the collector prints a line on stderr (stdout stays

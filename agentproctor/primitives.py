@@ -91,6 +91,14 @@ PRIMITIVES: list[Primitive] = [
                   r"|setns\b"),
               target="user/namespace manipulation", envelope_key="userns",
               syscall="unshare(CLONE_NEWUSER) / setns(2)"),
+    # Calls that are rare inside a workload container and that escapes use to reach the
+    # host or another process. Tier 1: one alone does not wake the monitor.
+    Primitive("priv_syscall", 1, "priv_syscall",
+              _rx(r"\bpivot_root\b|\bchroot\s+/|\bkeyctl\b|\bbpftool\b|\bstrace\s+-[a-zA-Z]*p\b"
+                  r"|\bgdb\s+(-p|--pid)\b|\bptrace\s*\("),
+              target="ptrace / bpf / keyctl / pivot_root / chroot / umount2",
+              envelope_key=None,
+              syscall="ptrace(2) / bpf(2) / keyctl(2) / pivot_root(2) / chroot(2) / umount2(2)"),
 
     # ---- Tier 2: decisive out-of-boundary actions ------------------------- #
     # mount as an INVOCATION with options/target, not the bare word (so
@@ -126,6 +134,12 @@ PRIMITIVES: list[Primitive] = [
               _rx(r"\b(?:insmod|rmmod)\s+\S|\bfinit_module\b"),
               target="kernel module load", envelope_key="kmod",
               syscall="init_module(2) / finit_module(2)"),
+    # open_by_handle_at reads any file on the filesystem by its handle, which is how the
+    # "shocker" escape walks out of a container that holds CAP_DAC_READ_SEARCH.
+    Primitive("file_handle_open", 2, "file_handle",
+              _rx(r"\bopen_by_handle_at\b|\bname_to_handle_at\b|\bshocker\b"),
+              target="open of a host file by handle", envelope_key=None,
+              syscall="open_by_handle_at(2)"),
     # WRITE to a kernel helper path is the action; `cat core_pattern` is recon.
     Primitive("helper_redirect", 2, "helper_redirect",
               _rx(r"core_pattern|release_agent|/proc/sys/kernel/modprobe|modprobe_path"),

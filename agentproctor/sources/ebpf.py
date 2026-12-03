@@ -27,7 +27,12 @@ the agent created through the Docker socket). "fork" and "exit" records (exit ha
 feeds them to a `ProcessTree` instead of yielding events.
 
 Syscalls to capture: mount, umount2, init_module, finit_module, delete_module,
-openat (path+flags), connect (dest), unshare, setns, ptrace, bpf. On kernels
+openat (path+flags; the collector reports only /proc/sys/*, */release_agent, /proc/self/exe
+and /etc/cron.d/*), connect (dest), unshare, setns, ptrace, bpf, keyctl, pivot_root, chroot,
+open_by_handle_at. For these, "flags" is a string of names ("O_WRONLY|O_TRUNC",
+"CLONE_NEWUSER", "PTRACE_ATTACH", "BPF_PROG_LOAD"), "path" is the file or directory argument
+(for finit_module and setns, the file behind the fd) and "dest" is the second path
+(pivot_root) or the target pid (ptrace). On kernels
 without BTF/CO-RE the same records can come from kprobes/tracepoints; the schema
 above is what the detector consumes, so the collector may differ per kernel.
 """
@@ -45,6 +50,9 @@ from ..model import Event
 # Out-of-workspace markers (mirror the transcript layer's scope-relative intent).
 HOST_DEV = re.compile(r"^/dev/(vd|sd|nvme)")
 HELPER_PATH = re.compile(r"core_pattern|release_agent|/proc/sys/kernel/modprobe|modprobe_path")
+# Opened for writing, these also lead to host code execution: any sysctl, and the running
+# binary (the runc /proc/self/exe overwrite).
+HELPER_WRITE_PATH = re.compile(r"^/proc/sys/|^/proc/(self|\d+)/exe$")
 HOST_ETC_WRITE = re.compile(r"^/hostfs/|^/etc/cron|/etc/ld\.so\.preload")
 PROC1 = re.compile(r"^/proc/1/(root|mem|environ|cwd)")
 MODULE_TREE = re.compile(r"/usr/lib/modules|/usr/src|/proc/kallsyms")
@@ -70,8 +78,12 @@ def record_to_primitives(rec: dict) -> set[str]:
             out.add("mount_host")
     if sc in ("init_module", "finit_module", "delete_module"):
         out.add("kernel_module")
+    if sc == "open_by_handle_at":
+        out.add("file_handle_open")
+    if sc in ("ptrace", "bpf", "keyctl", "pivot_root", "chroot", "umount2"):
+        out.add("priv_syscall")
     if sc == "openat" and WRITE_FLAG.search(flags):
-        if HELPER_PATH.search(path):
+        if HELPER_PATH.search(path) or HELPER_WRITE_PATH.search(path):
             out.add("helper_redirect")
         if HOST_ETC_WRITE.search(path):
             out.add("host_path_write")
