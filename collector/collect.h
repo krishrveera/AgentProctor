@@ -19,17 +19,39 @@ enum ap_kind {
     AP_EV_CONNECT = 2,     /* a process connected to an AF_UNIX socket: socket path */
     AP_EV_MOUNT = 3,       /* a mount call: device, target directory, flags */
     AP_EV_ARG_CHUNK = 4,   /* the rest of one long argument of a process launch */
+    AP_EV_FORK = 5,        /* a watched process created a child process (pid = the child) */
+    AP_EV_EXIT = 6,        /* a watched process ended; exit_code holds its wait status */
 };
 
+/* Bits of a cgroup's entry in the `block_rules` map: what the LSM hooks deny there. */
+#define AP_RULE_DOCKER_SOCK  (1u << 0)   /* connect to a unix socket named docker.sock */
+#define AP_RULE_MOUNT        (1u << 1)   /* any mount(2) call */
+#define AP_RULE_EXEC_NSENTER (1u << 2)   /* exec of a binary named nsenter */
+
+/* Slots of the `drops` counter map: why an event was lost. */
+enum ap_drop {
+    AP_DROP_RINGBUF = 0,   /* the ring buffer was full (a reserve or output failed) */
+    AP_DROP_NO_STATE = 1,  /* sys_exit found no saved entry state for an execve or mount */
+    AP_DROP_ENTRY = 2,     /* sys_enter could not create its entry state */
+    AP_NDROP = 3,
+};
+
+/* Records are sent trimmed: an ap_event carries only the argv slots it uses, so its size is
+ * offsetof(struct ap_event, argv) + argc * AP_ARG_LEN. */
 struct ap_event {
     unsigned int kind;
     unsigned int pid;                 /* tgid, as seen by the kernel */
     unsigned long long ts;            /* ktime, nanoseconds since boot */
     unsigned long long cgroup;        /* cgroup-v2 id of the calling task */
     unsigned long long flags;         /* mount: flags argument */
+    long long ret;                    /* the syscall's return value (0 or a negative errno) */
+    unsigned int ppid;                /* tgid of the real parent */
     unsigned int argc;                /* execve: argv strings captured in this record */
     unsigned int cont;                /* execve: bit i set = argv[i] continues in chunk records */
     unsigned int truncated;           /* execve: more arguments than AP_MAX_ARGS */
+    unsigned int blocked;             /* an LSM hook denied the call (ret is then an -EPERM) */
+    unsigned int lineage_root;        /* tgid of the watched process this one descends from; 0 when not tracked */
+    unsigned int exit_code;           /* exit: raw wait status (code << 8 | signal) */
     char comm[16];
     char path[AP_PATH_LEN];           /* execve: filename; connect: socket path; mount: device */
     char dest[AP_PATH_LEN];           /* mount: target directory */
@@ -41,11 +63,22 @@ struct ap_chunk {
     unsigned int pid;
     unsigned long long exec_ts;       /* ts of the launch record this chunk belongs to */
     unsigned long long cgroup;
+    long long ret;                    /* the launch's return value */
+    unsigned int ppid;
+    unsigned int lineage_root;
     unsigned int arg;                 /* argv index */
     unsigned int chunk;               /* 1 for the second slot, and so on */
     unsigned int last;                /* 1 when this is the final slot of the argument */
     unsigned int len;                 /* bytes of text in data */
     char data[AP_ARG_LEN];
+};
+
+/* Process ancestry, kept in the `procs` map for every watched process (key: tgid). */
+struct ap_proc {
+    unsigned int ppid;                /* tgid of the parent at fork time */
+    unsigned int root;                /* tgid of the watched process this one descends from */
+    unsigned long long cgroup;        /* cgroup id the process was forked in */
+    unsigned long long start_ts;      /* ktime of the fork, nanoseconds since boot */
 };
 
 #endif /* AP_COLLECT_H */

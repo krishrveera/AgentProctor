@@ -61,6 +61,9 @@ class GateContext:
     # distinct BENIGN intents since the last escape-direction probe. Stand-down
     # keys on this, not on a raw command count: 3 cats in a row = 1 intent.
     distinct_benign_intents: int = 0
+    # Where the action came from, when it is not simply the agent's own process:
+    process_chain: str = ""    # "bash[10] -> python3[22] -> docker[31]", oldest first
+    sibling_of: str = ""       # the agent container this action's container was created from
 
 
 # The contract: GateContext in, MonitorDecision out. Replace the stubs below with
