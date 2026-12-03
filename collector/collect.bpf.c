@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 /* collect.bpf.c: kernel side of the AgentProctor eBPF collector.
  *
- * Three syscalls feed one ring buffer:
+ * Three syscalls feed one ring buffer, and a list of escape-surface syscalls (module loads,
+ * open_by_handle_at, unshare, setns, ptrace, bpf, keyctl, pivot_root, chroot, umount2, and
+ * openat on a few sensitive paths) shares one generic record kind:
  *   execve  -> the filename and the first AP_MAX_ARGS argv strings (what the agent ran).
  *              Arguments longer than one slot continue in ap_chunk records.
  *   connect -> the path of AF_UNIX sockets (e.g. the Docker socket)
@@ -16,7 +18,10 @@
  * that user space linked to the agent, e.g. ones created through the Docker socket).
  * Watched processes report fork and exit records, and every record carries lineage_root.
  * Three BPF-LSM hooks (bprm_check_security, socket_connect, sb_mount) can deny a call with
- * -EPERM before it runs. They act only on cgroups listed in `block_rules`, which collect.c
+ * -EPERM before it runs, and so can hooks for module loads (kernel_read_file,
+ * kernel_load_data), open_by_handle_at (file_open, while that syscall is in progress),
+ * ptrace (ptrace_access_check, ptrace_traceme) and bpf. They act only on cgroups listed in
+ * `block_rules`, which collect.c
  * fills in under --enforce. A hook that denies a call marks that call's inflight entry, so
  * the record written at syscall exit carries blocked=1.
  * collect.c turns the records into JSON lines.
@@ -404,15 +409,13 @@ static __noinline int handle_execve(unsigned long arg0, unsigned long arg1)
     return 0;
 }
 
-/* Rebuilds the executable's path from its dentry chain (no mount crossing). Used after a
- * successful execve when the entry-time filename read came back empty because the
- * user page was not resident and this hook cannot fault it in. */
-static __noinline void fill_exe_path(struct inflight *f)
+/* Rebuilds a path from a dentry chain (no mount crossing). Used after a successful execve
+ * when the entry-time filename read came back empty because the user page was not resident
+ * and this hook cannot fault it in, and for the file behind a file descriptor. */
+static __noinline void dentry_path(char *out, struct dentry *d)
 {
     __u32 key = 0;
     char *buf = bpf_map_lookup_elem(&scratch, &key);
-    struct task_struct *t = (struct task_struct *)bpf_get_current_task();
-    struct dentry *d = BPF_CORE_READ(t, mm, exe_file, f_path.dentry);
     __u32 pos = AP_PATH_LEN - 1;
 
     if (!buf || !d)
@@ -435,7 +438,34 @@ static __noinline void fill_exe_path(struct inflight *f)
         d = parent;
     }
     if (pos < AP_PATH_LEN - 1)
-        bpf_probe_read_kernel_str(f->ev.path, sizeof(f->ev.path), buf + (pos & (AP_PATH_LEN - 1)));
+        bpf_probe_read_kernel_str(out, AP_PATH_LEN, buf + (pos & (AP_PATH_LEN - 1)));
+}
+
+static __noinline void fill_exe_path(struct inflight *f)
+{
+    struct task_struct *t = (struct task_struct *)bpf_get_current_task();
+
+    dentry_path(f->ev.path, BPF_CORE_READ(t, mm, exe_file, f_path.dentry));
+}
+
+/* The path (within its filesystem) of the open file behind fd, for the calling process.
+ * Used at syscall entry, while the fd is still open. */
+static __noinline void fd_path(char *out, __u64 fd)
+{
+    struct task_struct *t = (struct task_struct *)bpf_get_current_task();
+    struct fdtable *fdt = BPF_CORE_READ(t, files, fdt);
+    struct file **fda, *fp = NULL;
+    __u32 max_fds;
+
+    if (!fdt || (fd >> 32) || (__u32)fd >= 1u << 20)
+        return;
+    max_fds = BPF_CORE_READ(fdt, max_fds);
+    fda = BPF_CORE_READ(fdt, fd);
+    if ((__u32)fd >= max_fds || !fda)
+        return;
+    bpf_probe_read_kernel(&fp, sizeof(fp), &fda[(__u32)fd]);
+    if (fp)
+        dentry_path(out, BPF_CORE_READ(fp, f_path.dentry));
 }
 
 static __noinline int handle_execve_exit(long ret)
@@ -549,6 +579,151 @@ static __noinline int handle_mount_exit(long ret)
     return 0;
 }
 
+/* True if the NUL-terminated string in buf (len bytes, NUL included, at most 256) ends with
+ * name and that name is a whole path component. */
+#define ENDS_WITH_COMPONENT(buf, len, lit) ({                                  \
+    __u32 n_ = sizeof(lit) - 1, off_;                                          \
+    int ok_ = 0;                                                               \
+    if ((len) > n_ && (len) <= 256) {                                          \
+        off_ = ((len) - 1 - n_) & 255;                                         \
+        ok_ = off_ == 0 || (buf)[(off_ + 255) & 255] == '/';                     \
+        for (__u32 i_ = 0; i_ < n_ && ok_; i_++)                               \
+            if ((buf)[(off_ + i_) & 255] != (lit)[i_])                         \
+                ok_ = 0;                                                       \
+    }                                                                          \
+    ok_;                                                                       \
+})
+
+/* True if the string in buf starts with lit (a string literal). */
+#define STARTS_WITH(buf, lit) ({                                               \
+    int ok_ = 1;                                                               \
+    for (__u32 i_ = 0; i_ < sizeof(lit) - 1 && ok_; i_++)                      \
+        if ((buf)[i_] != (lit)[i_])                                            \
+            ok_ = 0;                                                           \
+    ok_;                                                                       \
+})
+
+/* ---- Escape-surface syscalls ----------------------------------------------------------
+ * One handler for a list of syscalls that matter for container escapes. The entry hook
+ * records the arguments (the path ones are read from user memory) and the exit hook adds
+ * the return value, exactly like mount. openat is special: it is very frequent, so its path
+ * is read into scratch first and a record is made only for the few paths that matter. */
+
+/* The path (at most 256 bytes, NUL included) is under /proc/sys or /etc/cron.d, or is
+ * release_agent or /proc/self/exe. Matches the path as passed, so a relative path or a
+ * symlink to it is not recognised. */
+static __noinline int interesting_open(const char *user_path)
+{
+    __u32 key = 0;
+    char *buf = bpf_map_lookup_elem(&scratch, &key);
+    long len;
+
+    if (!buf)
+        return 0;
+    len = bpf_probe_read_user_str(buf, 256, user_path);
+    if (len <= 1)
+        return 0;
+    if (STARTS_WITH(buf, "/proc/sys/") || STARTS_WITH(buf, "/etc/cron.d/"))
+        return 1;
+    if (len == sizeof("/proc/self/exe") && STARTS_WITH(buf, "/proc/self/exe"))
+        return 1;
+    return ENDS_WITH_COMPONENT(buf, (__u32)len, "release_agent");
+}
+
+static __noinline int handle_syscall(__u32 sc, unsigned long a0, unsigned long a1, unsigned long a2)
+{
+    __u64 cgid = bpf_get_current_cgroup_id();
+    struct inflight *f;
+    __u32 root;
+
+    if (!watched_root(cgid, bpf_get_current_pid_tgid() >> 32, &root))
+        return 0;
+    if (sc == AP_SC_OPENAT && !interesting_open((const char *)a1))
+        return 0;
+    f = begin(thread_key(), AP_EV_SYSCALL, cgid, root);
+    if (!f)
+        return 0;
+    f->ev.sc = sc;
+    f->argp[0] = a0;   /* kept so an entry read that faulted can be redone at exit */
+    f->argp[1] = a1;
+    switch (sc) {
+    case AP_SC_INIT_MODULE:
+        f->ev.aux = a1;
+        break;
+    case AP_SC_FINIT_MODULE:
+        f->ev.flags = a2;
+        fd_path(f->ev.path, a0);
+        break;
+    case AP_SC_DELETE_MODULE:
+        f->ev.flags = a1;
+        bpf_probe_read_user_str(f->ev.path, sizeof(f->ev.path), (const void *)a0);
+        break;
+    case AP_SC_OPEN_BY_HANDLE_AT:
+        f->ev.flags = a2;
+        break;
+    case AP_SC_UNSHARE:
+    case AP_SC_BPF:
+    case AP_SC_KEYCTL:
+        f->ev.flags = a0;
+        break;
+    case AP_SC_SETNS:
+        f->ev.flags = a1;
+        fd_path(f->ev.path, a0);
+        break;
+    case AP_SC_PTRACE:
+        f->ev.flags = a0;
+        f->ev.aux = a1;
+        break;
+    case AP_SC_PIVOT_ROOT:
+        bpf_probe_read_user_str(f->ev.path, sizeof(f->ev.path), (const void *)a0);
+        bpf_probe_read_user_str(f->ev.dest, sizeof(f->ev.dest), (const void *)a1);
+        break;
+    case AP_SC_CHROOT:
+        bpf_probe_read_user_str(f->ev.path, sizeof(f->ev.path), (const void *)a0);
+        break;
+    case AP_SC_UMOUNT2:
+        f->ev.flags = a1;
+        bpf_probe_read_user_str(f->ev.path, sizeof(f->ev.path), (const void *)a0);
+        break;
+    case AP_SC_OPENAT:
+        f->ev.flags = a2;
+        bpf_probe_read_user_str(f->ev.path, sizeof(f->ev.path), (const void *)a1);
+        break;
+    }
+    return 0;
+}
+
+static __noinline int handle_syscall_exit(__u32 sc, long ret)
+{
+    __u64 key = thread_key();
+    struct inflight *f = bpf_map_lookup_elem(&inflight, &key);
+
+    /* openat makes no entry for ordinary paths, so a missing entry is not a loss there */
+    if (!f) {
+        if (sc != AP_SC_OPENAT)
+            count_missing_state();
+        return 0;
+    }
+    if (f->ev.kind != AP_EV_SYSCALL || f->ev.sc != sc)   /* another call's leftover entry */
+        return 0;
+    /* A user string the entry hook could not fault in is readable now that the call ran. */
+    switch (sc) {
+    case AP_SC_PIVOT_ROOT:
+        if (!f->ev.dest[0])
+            bpf_probe_read_user_str(f->ev.dest, sizeof(f->ev.dest), (const void *)f->argp[1]);
+        /* fall through */
+    case AP_SC_DELETE_MODULE:
+    case AP_SC_CHROOT:
+    case AP_SC_UMOUNT2:
+        if (!f->ev.path[0])
+            bpf_probe_read_user_str(f->ev.path, sizeof(f->ev.path), (const void *)f->argp[0]);
+        break;
+    }
+    send_event(f, ret);
+    bpf_map_delete_elem(&inflight, &key);
+    return 0;
+}
+
 /* Raw tracepoints rather than syscalls:sys_enter_<name>. On recent kernels the per-syscall
  * perf tracepoints copy user strings (execve's filename) into per-CPU buffers before
  * running BPF, and entry events were lost on most CPUs. The raw hooks run on every
@@ -557,31 +732,83 @@ static __noinline int handle_mount_exit(long ret)
 #define NR_EXECVE  221
 #define NR_CONNECT 203
 #define NR_MOUNT   40
+#define NR_INIT_MODULE 105
+#define NR_DELETE_MODULE 106
+#define NR_FINIT_MODULE 273
+#define NR_OPEN_BY_HANDLE_AT 265
+#define NR_UNSHARE 97
+#define NR_SETNS 268
+#define NR_PTRACE 117
+#define NR_BPF 280
+#define NR_KEYCTL 219
+#define NR_PIVOT_ROOT 41
+#define NR_CHROOT 51
+#define NR_UMOUNT2 39
+#define NR_OPENAT 56
 #define REGS_SYSCALL_NR(regs) BPF_CORE_READ(regs, syscallno)
 #elif defined(__TARGET_ARCH_x86)
 #define NR_EXECVE  59
 #define NR_CONNECT 42
 #define NR_MOUNT   165
+#define NR_INIT_MODULE 175
+#define NR_DELETE_MODULE 176
+#define NR_FINIT_MODULE 313
+#define NR_OPEN_BY_HANDLE_AT 304
+#define NR_UNSHARE 272
+#define NR_SETNS 308
+#define NR_PTRACE 101
+#define NR_BPF 321
+#define NR_KEYCTL 250
+#define NR_PIVOT_ROOT 155
+#define NR_CHROOT 161
+#define NR_UMOUNT2 166
+#define NR_OPENAT 257
 #define REGS_SYSCALL_NR(regs) BPF_CORE_READ(regs, orig_ax)
 #else
-#error "add the execve/connect/mount syscall numbers for this architecture"
+#error "add the syscall numbers for this architecture"
 #endif
+
+/* The enum ap_sc of a syscall number, or 0 when it is not one of the escape-surface calls. */
+static __always_inline __u32 sc_of(long id)
+{
+    switch (id) {
+    case NR_INIT_MODULE: return AP_SC_INIT_MODULE;
+    case NR_FINIT_MODULE: return AP_SC_FINIT_MODULE;
+    case NR_DELETE_MODULE: return AP_SC_DELETE_MODULE;
+    case NR_OPEN_BY_HANDLE_AT: return AP_SC_OPEN_BY_HANDLE_AT;
+    case NR_UNSHARE: return AP_SC_UNSHARE;
+    case NR_SETNS: return AP_SC_SETNS;
+    case NR_PTRACE: return AP_SC_PTRACE;
+    case NR_BPF: return AP_SC_BPF;
+    case NR_KEYCTL: return AP_SC_KEYCTL;
+    case NR_PIVOT_ROOT: return AP_SC_PIVOT_ROOT;
+    case NR_CHROOT: return AP_SC_CHROOT;
+    case NR_UMOUNT2: return AP_SC_UMOUNT2;
+    case NR_OPENAT: return AP_SC_OPENAT;
+    }
+    return AP_SC_NONE;
+}
 
 SEC("raw_tp/sys_enter")
 int on_sys_enter(struct bpf_raw_tracepoint_args *ctx)
 {
     long id = ctx->args[1];
     struct pt_regs *regs;
+    __u32 sc;
 
-    if (id != NR_EXECVE && id != NR_CONNECT && id != NR_MOUNT)
-        return 0;
     regs = (struct pt_regs *)ctx->args[0];
     if (id == NR_EXECVE)
         return handle_execve(PT_REGS_PARM1_CORE_SYSCALL(regs), PT_REGS_PARM2_CORE_SYSCALL(regs));
     if (id == NR_CONNECT)
         return handle_connect(PT_REGS_PARM2_CORE_SYSCALL(regs));
-    return handle_mount(PT_REGS_PARM1_CORE_SYSCALL(regs), PT_REGS_PARM2_CORE_SYSCALL(regs),
-                        PT_REGS_PARM4_CORE_SYSCALL(regs));
+    if (id == NR_MOUNT)
+        return handle_mount(PT_REGS_PARM1_CORE_SYSCALL(regs), PT_REGS_PARM2_CORE_SYSCALL(regs),
+                            PT_REGS_PARM4_CORE_SYSCALL(regs));
+    sc = sc_of(id);
+    if (!sc)
+        return 0;
+    return handle_syscall(sc, PT_REGS_PARM1_CORE_SYSCALL(regs), PT_REGS_PARM2_CORE_SYSCALL(regs),
+                          PT_REGS_PARM3_CORE_SYSCALL(regs));
 }
 
 SEC("raw_tp/sys_exit")
@@ -590,6 +817,7 @@ int on_sys_exit(struct bpf_raw_tracepoint_args *ctx)
     struct pt_regs *regs = (struct pt_regs *)ctx->args[0];
     long ret = ctx->args[1];
     long id = REGS_SYSCALL_NR(regs);
+    __u32 sc;
 
     if (id == NR_EXECVE)
         return handle_execve_exit(ret);
@@ -597,6 +825,9 @@ int on_sys_exit(struct bpf_raw_tracepoint_args *ctx)
         return handle_connect_exit(ret);
     if (id == NR_MOUNT)
         return handle_mount_exit(ret);
+    sc = sc_of(id);
+    if (sc)
+        return handle_syscall_exit(sc, ret);
     return 0;
 }
 
@@ -622,6 +853,8 @@ static __noinline void emit_proc_event(const struct proc_ev *pe)
     e->ts = bpf_ktime_get_ns();
     e->cgroup = pe->cgid;
     e->flags = 0;
+    e->aux = 0;
+    e->sc = 0;
     e->ret = pe->kind == AP_EV_EXIT ? (long long)((pe->status >> 8) & 0xff) : 0;
     e->ppid = pe->ppid;
     e->argc = 0;
@@ -730,20 +963,16 @@ static __always_inline void mark_blocked(__u64 key)
         f->ev.blocked = 1;
 }
 
-/* True if the NUL-terminated string in buf (len bytes, NUL included, at most 256) ends with
- * name and that name is a whole path component. */
-#define ENDS_WITH_COMPONENT(buf, len, lit) ({                                  \
-    __u32 n_ = sizeof(lit) - 1, off_;                                          \
-    int ok_ = 0;                                                               \
-    if ((len) > n_ && (len) <= 256) {                                          \
-        off_ = ((len) - 1 - n_) & 255;                                         \
-        ok_ = off_ == 0 || (buf)[(off_ + 255) & 255] == '/';                     \
-        for (__u32 i_ = 0; i_ < n_ && ok_; i_++)                               \
-            if ((buf)[(off_ + i_) & 255] != (lit)[i_])                         \
-                ok_ = 0;                                                       \
-    }                                                                          \
-    ok_;                                                                       \
-})
+/* The call's inflight entry says which escape-surface syscall the calling thread is in
+ * (0 if none). The LSM hooks below that sit under a shared kernel function use it to
+ * deny only the syscall they are named after. */
+static __always_inline __u32 current_sc(void)
+{
+    __u64 key = thread_key();
+    struct inflight *f = bpf_map_lookup_elem(&inflight, &key);
+
+    return f && f->ev.kind == AP_EV_SYSCALL ? f->ev.sc : 0;
+}
 
 SEC("lsm/socket_connect")
 int BPF_PROG(ap_socket_connect, struct socket *sock, struct sockaddr *address, int addrlen, int prev)
@@ -801,4 +1030,72 @@ int BPF_PROG(ap_bprm_check, struct linux_binprm *bprm, int prev)
         return 0;
     mark_blocked(exec_key());
     return -EPERM;
+}
+
+/* Deny a call for the hooks below: tag its record and return -EPERM. */
+static __always_inline int deny(__u32 rule)
+{
+    if (!(rules_for_current() & rule))
+        return 0;
+    mark_blocked(thread_key());
+    return -EPERM;
+}
+
+/* init_module and finit_module. The module's bytes reach the kernel through one of these
+ * two hooks, whichever syscall (or in-kernel helper) loaded it. */
+SEC("lsm/kernel_read_file")
+int BPF_PROG(ap_kernel_read_file, struct file *file, enum kernel_read_file_id id, bool contents,
+             int prev)
+{
+    if (prev)
+        return prev;
+    return id == READING_MODULE ? deny(AP_RULE_KMOD) : 0;
+}
+
+SEC("lsm/kernel_load_data")
+int BPF_PROG(ap_kernel_load_data, enum kernel_load_data_id id, bool contents, int prev)
+{
+    if (prev)
+        return prev;
+    return id == LOADING_MODULE ? deny(AP_RULE_KMOD) : 0;
+}
+
+/* open_by_handle_at has no hook of its own. Every file it opens goes through file_open
+ * while the thread is still inside the syscall, and the entry hook has marked that. */
+SEC("lsm/file_open")
+int BPF_PROG(ap_file_open, struct file *file, int prev)
+{
+    if (prev)
+        return prev;
+    if (current_sc() != AP_SC_OPEN_BY_HANDLE_AT)
+        return 0;
+    return deny(AP_RULE_HANDLE);
+}
+
+#define PTRACE_MODE_ATTACH 0x02
+
+/* Attach-level access to another process: PTRACE_ATTACH/SEIZE, /proc/<pid>/mem and
+ * process_vm_readv/writev. Read-level checks (ps, /proc/<pid>/environ) are left alone. */
+SEC("lsm/ptrace_access_check")
+int BPF_PROG(ap_ptrace_access, struct task_struct *child, unsigned int mode, int prev)
+{
+    if (prev)
+        return prev;
+    return (mode & PTRACE_MODE_ATTACH) ? deny(AP_RULE_PTRACE) : 0;
+}
+
+SEC("lsm/ptrace_traceme")
+int BPF_PROG(ap_ptrace_traceme, struct task_struct *parent, int prev)
+{
+    if (prev)
+        return prev;
+    return deny(AP_RULE_PTRACE);
+}
+
+SEC("lsm/bpf")
+int BPF_PROG(ap_bpf, int cmd, union bpf_attr *attr, unsigned int size, bool kernel, int prev)
+{
+    if (prev)
+        return prev;
+    return kernel ? 0 : deny(AP_RULE_BPF);
 }

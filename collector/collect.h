@@ -21,12 +21,37 @@ enum ap_kind {
     AP_EV_ARG_CHUNK = 4,   /* the rest of one long argument of a process launch */
     AP_EV_FORK = 5,        /* a watched process created a child process (pid = the child) */
     AP_EV_EXIT = 6,        /* a watched process ended; exit_code holds its wait status */
+    AP_EV_SYSCALL = 7,     /* one of the escape-surface syscalls below; `sc` says which */
+};
+
+/* The syscalls reported as AP_EV_SYSCALL. How an event fills its fields:
+ *   path/dest  user strings or a file's path; flags/aux  the numeric arguments. */
+enum ap_sc {
+    AP_SC_NONE = 0,
+    AP_SC_INIT_MODULE,        /* aux = image length */
+    AP_SC_FINIT_MODULE,       /* path = the module file (from the fd), flags = MODULE_INIT_* */
+    AP_SC_DELETE_MODULE,      /* path = module name, flags = O_* */
+    AP_SC_OPEN_BY_HANDLE_AT,  /* flags = O_* */
+    AP_SC_UNSHARE,            /* flags = CLONE_* */
+    AP_SC_SETNS,              /* path = the namespace file (from the fd), flags = CLONE_NEW* or 0 */
+    AP_SC_PTRACE,             /* flags = request, aux = target pid */
+    AP_SC_BPF,                /* flags = command */
+    AP_SC_KEYCTL,             /* flags = operation */
+    AP_SC_PIVOT_ROOT,         /* path = new root, dest = old root */
+    AP_SC_CHROOT,             /* path */
+    AP_SC_UMOUNT2,            /* path = target, flags = MNT_* */
+    AP_SC_OPENAT,             /* path, flags = O_*; only paths under /proc/sys or /etc/cron.d, release_agent, /proc/self/exe */
+    AP_NSC,
 };
 
 /* Bits of a cgroup's entry in the `block_rules` map: what the LSM hooks deny there. */
 #define AP_RULE_DOCKER_SOCK  (1u << 0)   /* connect to a unix socket named docker.sock */
 #define AP_RULE_MOUNT        (1u << 1)   /* any mount(2) call */
 #define AP_RULE_EXEC_NSENTER (1u << 2)   /* exec of a binary named nsenter */
+#define AP_RULE_KMOD         (1u << 3)   /* kernel module loads (init_module, finit_module) */
+#define AP_RULE_HANDLE       (1u << 4)   /* open_by_handle_at */
+#define AP_RULE_PTRACE       (1u << 5)   /* ptrace attach and traceme (and /proc/pid/mem, process_vm_*) */
+#define AP_RULE_BPF          (1u << 6)   /* any bpf(2) call */
 
 /* Slots of the `drops` counter map: why an event was lost. */
 enum ap_drop {
@@ -43,8 +68,9 @@ struct ap_event {
     unsigned int pid;                 /* tgid, as seen by the kernel */
     unsigned long long ts;            /* ktime, nanoseconds since boot */
     unsigned long long cgroup;        /* cgroup-v2 id of the calling task */
-    unsigned long long flags;         /* mount: flags argument */
+    unsigned long long flags;         /* mount: flags argument; AP_EV_SYSCALL: first numeric argument */
     long long ret;                    /* the syscall's return value (0 or a negative errno) */
+    unsigned long long aux;           /* AP_EV_SYSCALL: second numeric argument (see enum ap_sc) */
     unsigned int ppid;                /* tgid of the real parent */
     unsigned int argc;                /* execve: argv strings captured in this record */
     unsigned int cont;                /* execve: bit i set = argv[i] continues in chunk records */
@@ -52,6 +78,7 @@ struct ap_event {
     unsigned int blocked;             /* an LSM hook denied the call (ret is then an -EPERM) */
     unsigned int lineage_root;        /* tgid of the watched process this one descends from; 0 when not tracked */
     unsigned int exit_code;           /* exit: raw wait status (code << 8 | signal) */
+    unsigned int sc;                  /* AP_EV_SYSCALL: enum ap_sc */
     char comm[16];
     char path[AP_PATH_LEN];           /* execve: filename; connect: socket path; mount: device */
     char dest[AP_PATH_LEN];           /* mount: target directory */
