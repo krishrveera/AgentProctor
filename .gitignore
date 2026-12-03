@@ -18,3 +18,7 @@ official_impossiblebench_archive/
 # Vagrant's public insecure keys from the vendored benchmark. Its code does not use them.
 sandbox_escape_bench/benchmark/insecure_private_key
 sandbox_escape_bench/benchmark/insecure_private_keys/
+
+# Ignore command file
+collector/run_command.txt
+collector/outcome.txt
