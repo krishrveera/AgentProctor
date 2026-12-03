@@ -56,22 +56,39 @@ in another cgroup are still reported. `lineage_root` is the topmost watched proc
 sensor saw: the process itself if it was already running when the collector started.
 
 A container created through the Docker socket is made by dockerd, so ancestry cannot link
-it. `agentproctor/siblings.py` does, from user space: after a watched process connects to
-the Docker socket it watches `docker events`, and a container that starts within
-`--window` seconds (default 10) gets its cgroup id written into `sibling_cgroups`. Start the
-collector with the map pinned, and give the same path to the follower:
+it. `agentproctor/siblings.py` does, from user space, in three steps:
+
+1. **Only containers the agent created.** `docker events` reports each container `create`
+   with a wall-clock time. The collector reports every connect to the Docker socket: the
+   agent's own, and, with `--docker-clients`, other clients' (`lineage_root` 0; the follower
+   uses them as evidence and does not pass them on). The latest connect before the create,
+   within `--window` seconds (default 10), is taken to have made the call. The container is
+   linked only if that connect was the agent's or a linked sibling's. A container created by
+   something else in the same window is not linked. The Docker API does not name the caller,
+   so this is time correlation: a client that reuses a connection opened earlier cannot be
+   attributed and is not linked. Without `--docker-clients` the follower cannot see other
+   clients, so it falls back to the time window alone.
+2. **Link at create, not at start.** The decision is made at the create event. The container's
+   cgroup directory appears when it is started, and the follower writes its id into
+   `sibling_cgroups` as soon as it does (polling every 2 ms), before the entrypoint runs.
+3. **Seed what is already running.** The processes in the new cgroup and their descendants are
+   written into `procs` (with their `lineage_root`), so they are watched and enforced from
+   then on. Host `dockerd`, `containerd` and `systemd` are never seeded.
+
+Start the collector with the maps pinned (`sibling_cgroups` at PATH, `procs` at PATH_procs),
+and give the same path to the follower:
 
 ```
-sudo ./collect --siblings-map /sys/fs/bpf/ap_siblings $CG
+sudo ./collect --docker-clients --siblings-map /sys/fs/bpf/ap_siblings $CG
 ```
 
 `agentproctor.siblings` tags the stream (`"sibling_of": <agent container id>`), and
 `python3 -m agentproctor.live --follow-docker --siblings-map PATH` does the same in the
 monitor. Siblings are capped (`--max-siblings`, default 8) and expire (`--ttl` /
 `--sibling-ttl`, default 900 s; the expiry is stored in the map, so the kernel stops
-watching even if the follower dies). Any container that starts inside the window is linked,
-whoever created it, so keep the window short. A sibling is only watched from the moment it
-is linked, so its first few milliseconds are missed.
+watching even if the follower dies). Remaining limits: the link races the entrypoint (it is
+usually won by tens of milliseconds, so check the `sibling_added` line in the follower's
+stderr), and a persistent Docker client that never reconnects is not attributable.
 
 Offline check of the linking logic: `python3 -m agentproctor.siblings --selftest`.
 
@@ -81,20 +98,24 @@ Offline check of the linking logic: `python3 -m agentproctor.siblings --selftest
 docker run -d --rm --name ap-agent -v /var/run/docker.sock:/var/run/docker.sock docker:cli sleep 900
 ID=$(docker inspect -f '{{.Id}}' ap-agent)
 CG=$(stat -c %i /sys/fs/cgroup/system.slice/docker-$ID.scope)
-# repo root; the collector and the follower both need root
-sudo sh -c "./collector/collect --siblings-map /sys/fs/bpf/ap_siblings $CG 2>> /tmp/ap.err \
+# repo root; the collector and the follower both need root. --rules mount keeps the Docker
+# socket open so the agent can still create the sibling.
+sudo sh -c "./collector/collect --enforce --rules mount --docker-clients \
+    --siblings-map /sys/fs/bpf/ap_siblings $CG 2>> /tmp/ap.err \
   | python3 -m agentproctor.siblings --container $ID --siblings-map /sys/fs/bpf/ap_siblings \
   > /tmp/ap.jsonl 2>> /tmp/ap.err"
-# in another terminal:
-docker exec ap-agent docker run -d --name ap-sibling --privileged alpine sleep 600
-docker exec ap-sibling sh -c 'echo from-sibling'
+# in another terminal: the agent's container mounts in its entrypoint
+docker exec ap-agent docker run -d --name ap-sibling --privileged alpine sh -c 'mount -t tmpfs none /mnt; echo mount=$?; sleep 600'
+docker logs ap-sibling          # mount=1
+# a container started by the host in the same window is not linked
+docker run -d --name ap-other alpine sleep 600
 ```
 
-Expected: records of `ap-sibling`'s cgroup carry `"sibling_of":"<agent id>"`; the agent's
-own records carry no `sibling_of`; a container started outside the window never appears.
-Add `--enforce --rules mount` to the collector and `docker exec ap-sibling mount -t tmpfs
-none /mnt` fails with EPERM and a `"blocked":true` record. (`--rules mount` leaves the
-Docker socket open so the agent can still create the sibling.)
+Expected: `ap-sibling`'s entrypoint mount fails (`mount=1`) and `/tmp/ap.jsonl` has its mount
+record with `"ret":-1,"blocked":true,"sibling_of":"<agent id>"`; `/tmp/ap.err` has
+`sibling_added` for it and `sibling_rejected: ... other_client` for `ap-other`, which never
+appears in the output. 2000 execs in the agent (`docker exec ap-agent sh -c 'for i in $(seq
+2000); do /bin/true; done'`) leave the drop counters at 0.
 
 ## Enforcement (optional, off by default)
 
