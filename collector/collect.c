@@ -16,7 +16,15 @@
  *
  * Without --enforce nothing is ever denied. --enforce needs a cgroup id, so it can never
  * touch the host, and a kernel with BPF LSM ("bpf" in /sys/kernel/security/lsm).
- * --block-nsenter adds a deny rule for executing nsenter.
+ * --block-nsenter adds a deny rule for executing nsenter. --rules docker-sock,mount,nsenter
+ * picks the rules exactly (default under --enforce: docker-sock,mount).
+ *
+ * With a cgroup id the collector also follows what the agent spawns: children of a watched
+ * process are watched even in another cgroup, and they report fork and exit records.
+ *   sudo ./collect --siblings-map /sys/fs/bpf/ap_siblings <cgroup-id>
+ * pins the `sibling_cgroups` map there, so that agentproctor.siblings (or live.py) can add
+ * the cgroup ids of containers created through the Docker socket while it runs. Siblings
+ * are watched and, under --enforce, blocked by the same rules as the target.
  *
  * Needs root (or CAP_BPF and CAP_PERFMON). Ctrl-C or SIGTERM stops it cleanly.
  */
@@ -27,6 +35,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 #include "collect.h"
@@ -101,9 +110,18 @@ static void print_event(const struct ap_event *e)
         json_str(e->dest, strnlen(e->dest, sizeof(e->dest)));
         printf(",\"ret\":%lld", e->ret);
         break;
+    case AP_EV_FORK:
+        fputs(",\"syscall\":\"fork\",\"path\":null,\"flags\":null,\"dest\":null,\"ret\":0", stdout);
+        break;
+    case AP_EV_EXIT:
+        printf(",\"syscall\":\"exit\",\"path\":null,\"flags\":null,\"dest\":null,"
+               "\"exit_code\":%u,\"signal\":%u,\"ret\":%lld",
+               (e->exit_code >> 8) & 0xff, e->exit_code & 0x7f, e->ret);
+        break;
     default:
         return;
     }
+    printf(",\"lineage_root\":%u", e->lineage_root);
     /* the key is present only on denied calls, so records stay as before otherwise */
     if (e->blocked)
         fputs(",\"blocked\":true", stdout);
@@ -119,7 +137,7 @@ static void print_chunk(const struct ap_chunk *c)
            "\"exec_ts\":%llu,\"arg\":%u,\"chunk\":%u,\"last\":%s,\"data\":",
            c->cgroup, c->pid, c->ppid, c->exec_ts, c->arg, c->chunk, c->last ? "true" : "false");
     json_str(c->data, n);
-    printf(",\"ret\":%lld}\n", c->ret);
+    printf(",\"ret\":%lld,\"lineage_root\":%u}\n", c->ret, c->lineage_root);
 }
 
 static int handle_event(void *ctx, void *data, size_t size)
@@ -185,6 +203,29 @@ static void report_drops(int map_fd, int ncpus, unsigned long long *prev)
     free(vals);
 }
 
+/* "docker-sock,mount" -> AP_RULE_* bits. Returns -1 on an unknown name. */
+static int parse_rules(const char *list, __u32 *bits)
+{
+    char *copy = strdup(list), *save = NULL, *tok;
+    int bad = 0;
+
+    if (!copy)
+        return -1;
+    *bits = 0;
+    for (tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+        if (!strcmp(tok, "docker-sock"))
+            *bits |= AP_RULE_DOCKER_SOCK;
+        else if (!strcmp(tok, "mount"))
+            *bits |= AP_RULE_MOUNT;
+        else if (!strcmp(tok, "nsenter"))
+            *bits |= AP_RULE_EXEC_NSENTER;
+        else
+            bad = 1;
+    }
+    free(copy);
+    return bad || !*bits ? -1 : 0;
+}
+
 int main(int argc, char **argv)
 {
     struct collect_bpf *skel;
@@ -193,17 +234,24 @@ int main(int argc, char **argv)
     __u32 key = 0;
     unsigned long long prev_drops[AP_NDROP] = {0};
     double next_report;
-    int ncpus, err = 1;
+    int ncpus, err = 1, pinned = 0;
 
     int enforce = 0, i;
-    __u32 rules = 0;
-    int have_target = 0;
+    __u32 rules = 0, chosen = 0;
+    int have_target = 0, have_rules = 0;
+    const char *siblings_path = NULL;
 
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--enforce")) {
             enforce = 1;
         } else if (!strcmp(argv[i], "--block-nsenter")) {
             rules |= AP_RULE_EXEC_NSENTER;
+        } else if (!strcmp(argv[i], "--rules") && i + 1 < argc) {
+            if (parse_rules(argv[++i], &chosen))
+                goto usage;
+            have_rules = 1;
+        } else if (!strcmp(argv[i], "--siblings-map") && i + 1 < argc) {
+            siblings_path = argv[++i];
         } else if (!have_target && argv[i][0] != '-') {
             target = strtoull(argv[i], NULL, 10);
             have_target = 1;
@@ -212,9 +260,13 @@ int main(int argc, char **argv)
         }
     }
     if (enforce)
-        rules |= AP_RULE_DOCKER_SOCK | AP_RULE_MOUNT;
-    if (rules && !enforce)
+        rules |= have_rules ? chosen : (AP_RULE_DOCKER_SOCK | AP_RULE_MOUNT);
+    if ((rules || have_rules) && !enforce)
         goto usage;
+    if (siblings_path && !target) {
+        fprintf(stderr, "--siblings-map needs a non-zero cgroup id\n");
+        return 2;
+    }
     if (enforce && !target) {
         fprintf(stderr, "--enforce needs a non-zero cgroup id\n");
         return 2;
@@ -242,6 +294,15 @@ int main(int argc, char **argv)
                                       &rules, sizeof(rules), BPF_ANY)) {
         fprintf(stderr, "failed to set the block rules\n");
         goto out;
+    }
+    if (siblings_path) {
+        unlink(siblings_path);   /* a stale pin from an earlier run */
+        if (bpf_map__pin(skel->maps.sibling_cgroups, siblings_path)) {
+            fprintf(stderr, "failed to pin the sibling map at %s (is bpffs mounted?)\n",
+                    siblings_path);
+            goto out;
+        }
+        pinned = 1;
     }
     if (collect_bpf__attach(skel)) {
         fprintf(stderr, "failed to attach the tracepoints\n");
@@ -287,10 +348,13 @@ int main(int argc, char **argv)
     goto out;
 
 usage:
-    fprintf(stderr, "usage: %s [--enforce [--block-nsenter]] [cgroup-id]\n", argv[0]);
+    fprintf(stderr, "usage: %s [--enforce [--rules docker-sock,mount,nsenter] [--block-nsenter]] "
+            "[--siblings-map PATH] [cgroup-id]\n", argv[0]);
     return 2;
 
 out:
+    if (pinned)
+        unlink(siblings_path);
     ring_buffer__free(rb);
     collect_bpf__destroy(skel);
     return err;

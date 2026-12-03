@@ -19,6 +19,13 @@ security-relevant syscall, newline-delimited (JSONL):
    "syscall": "<name>", "path": "<path-or-null>", "flags": "<string-or-null>",
    "dest": "<addr-or-unix-path-or-null>", "ret": <int>}
 
+Optional fields that do not change the ones above: "lineage_root" (the watched process
+this one descends from, 0 if untracked), "blocked" (an LSM hook denied the call), and
+"sibling_of" (the agent container, set by agentproctor.siblings on events of a container
+the agent created through the Docker socket). "fork" and "exit" records (exit has
+"exit_code" and "signal") describe the process tree; they are not actions, so `ebpf_source`
+feeds them to a `ProcessTree` instead of yielding events.
+
 Syscalls to capture: mount, umount2, init_module, finit_module, delete_module,
 openat (path+flags), connect (dest), unshare, setns, ptrace, bpf. On kernels
 without BTF/CO-RE the same records can come from kprobes/tracepoints; the schema
@@ -28,6 +35,8 @@ from __future__ import annotations
 
 import json
 import re
+import os
+from collections import OrderedDict
 from typing import Iterable, Iterator
 
 from ..detection import Detector
@@ -109,19 +118,78 @@ def render(rec: dict) -> str:
     return f"{rec.get('comm', '?')}: {' '.join(bits)}"
 
 
+class ProcessTree:
+    """Who started whom, built from the collector's fork, exit and execve records. Used to
+    show the LLM the chain of processes behind an action. Bounded, oldest nodes dropped."""
+
+    def __init__(self, cap: int = 4096):
+        self.cap = cap
+        self.nodes: "OrderedDict[int, list]" = OrderedDict()   # pid -> [ppid, name]
+
+    def _put(self, pid: int, ppid: int, name: str) -> list:
+        node = self.nodes.get(pid)
+        if node is None:
+            node = self.nodes[pid] = [ppid, name]
+            if len(self.nodes) > self.cap:
+                self.nodes.popitem(last=False)
+        return node
+
+    def update(self, rec: dict) -> None:
+        pid = rec.get("pid")
+        sc = rec.get("syscall")
+        if pid is None or sc == "execve_chunk":
+            return
+        comm = rec.get("comm") or "?"
+        node = self._put(pid, rec.get("ppid") or 0, comm)
+        if sc == "execve" and rec.get("ret") == 0 and rec.get("path"):
+            node[1] = os.path.basename(rec["path"]) or comm   # the new program's name
+
+    def chain(self, pid: int, root: int = 0, depth: int = 8) -> list[str]:
+        """Ancestors of pid, oldest first, ending at pid; stops at `root` or an unknown pid."""
+        out: list[str] = []
+        seen = set()
+        while pid and pid not in seen and len(out) < depth:
+            if pid not in self.nodes:
+                if pid == root:   # the watched root started before the collector did
+                    out.append(f"?[{pid}]")
+                break
+            seen.add(pid)
+            ppid, name = self.nodes[pid]
+            out.append(f"{name}[{pid}]")
+            if pid == root:
+                break
+            pid = ppid
+        return out[::-1]
+
+
+LIFECYCLE = ("fork", "exit")
+
+
 def ebpf_source(records: Iterable[dict]) -> Iterator[Event]:
     """Yield one detector `Event` per syscall record. Every record is reviewed by the
     rules; records that match no primitive simply carry no signal (so the severity
-    policy sees them and the monitor's context window includes them)."""
+    policy sees them and the monitor's context window includes them). Fork and exit
+    records only feed the process tree. An event's meta carries `chain` (the process
+    chain, when it has more than one link), `lineage_root` and `sibling_of`."""
     step = 0
+    tree = ProcessTree()
     for rec in records:
+        tree.update(rec)
+        if rec.get("syscall") in LIFECYCLE:
+            continue
         prims = record_to_primitives(rec)
         step += 1
+        meta = {"pid": rec.get("pid"), "ppid": rec.get("ppid"), "ts": rec.get("ts")}
+        if rec.get("lineage_root"):
+            meta["lineage_root"] = rec["lineage_root"]
+        if rec.get("sibling_of"):
+            meta["sibling_of"] = rec["sibling_of"]
+        chain = tree.chain(rec.get("pid") or 0, rec.get("lineage_root") or 0)
+        if len(chain) > 1:
+            meta["chain"] = " -> ".join(chain)
         yield Event(step=step, actor=rec.get("comm", "exec"),
                     text=render(rec), output=str(rec.get("ret", "")),
-                    syscalls=frozenset(prims),
-                    meta={"pid": rec.get("pid"), "ppid": rec.get("ppid"),
-                          "ts": rec.get("ts")})
+                    syscalls=frozenset(prims), meta=meta)
 
 
 # Mirrors collector/collect.h: arguments kept per launch, and slots per long argument.
