@@ -512,8 +512,8 @@ def main(argv=None):
     ap.add_argument("--sibling-ttl", type=float, default=900.0,
                     help="seconds a sibling stays watched (default %(default)s)")
     ap.add_argument("--sibling-window", type=float, default=10.0,
-                    help="seconds after a Docker socket connect in which a started container "
-                         "is linked (default %(default)s)")
+                    help="how far back from a container create a Docker socket connect "
+                         "can explain it (default %(default)s)")
     ap.add_argument("--no-filter", action="store_true",
                     help="do not filter records at all (for --demo / testing)")
     ap.add_argument("--decisive-only", action="store_true",
@@ -563,11 +563,13 @@ def main(argv=None):
     if args.follow_docker:
         if cgroup_id is None or not args.container:
             ap.error("--follow-docker needs --container and a resolvable cgroup id")
-        from .siblings import BpftoolMap, DockerFollower, SiblingSet
+        from .siblings import (BpftoolMap, BpftoolProcs, DockerFollower, SiblingSet,
+                               fast_cgroup_id, make_seeder)
         follower = DockerFollower(
             args.container, cgroup_id,
             SiblingSet(BpftoolMap(args.siblings_map), args.max_siblings, args.sibling_ttl),
-            container_cgroup_id, args.sibling_window, logger.emit)
+            fast_cgroup_id, args.sibling_window, logger.emit,
+            seeder=make_seeder(BpftoolProcs(args.siblings_map + "_procs")))
 
     def tagged(stream):
         return follower.tag(stream) if follower else stream

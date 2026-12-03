@@ -24,7 +24,10 @@
  *   sudo ./collect --siblings-map /sys/fs/bpf/ap_siblings <cgroup-id>
  * pins the `sibling_cgroups` map there, so that agentproctor.siblings (or live.py) can add
  * the cgroup ids of containers created through the Docker socket while it runs. Siblings
- * are watched and, under --enforce, blocked by the same rules as the target.
+ * are watched and, under --enforce, blocked by the same rules as the target. It also pins
+ * `procs` at PATH_procs, so user space can seed the processes already running in a new
+ * sibling. --docker-clients adds records (lineage_root 0) for connects to the Docker socket
+ * from processes that are not watched, so user space can tell who made a Docker API call.
  *
  * Needs root (or CAP_BPF and CAP_PERFMON). Ctrl-C or SIGTERM stops it cleanly.
  */
@@ -240,6 +243,8 @@ int main(int argc, char **argv)
     __u32 rules = 0, chosen = 0;
     int have_target = 0, have_rules = 0;
     const char *siblings_path = NULL;
+    char procs_path[256] = "";
+    int docker_clients = 0;
 
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--enforce")) {
@@ -250,6 +255,8 @@ int main(int argc, char **argv)
             if (parse_rules(argv[++i], &chosen))
                 goto usage;
             have_rules = 1;
+        } else if (!strcmp(argv[i], "--docker-clients")) {
+            docker_clients = 1;
         } else if (!strcmp(argv[i], "--siblings-map") && i + 1 < argc) {
             siblings_path = argv[++i];
         } else if (!have_target && argv[i][0] != '-') {
@@ -263,8 +270,13 @@ int main(int argc, char **argv)
         rules |= have_rules ? chosen : (AP_RULE_DOCKER_SOCK | AP_RULE_MOUNT);
     if ((rules || have_rules) && !enforce)
         goto usage;
-    if (siblings_path && !target) {
-        fprintf(stderr, "--siblings-map needs a non-zero cgroup id\n");
+    if ((siblings_path || docker_clients) && !target) {
+        fprintf(stderr, "--siblings-map and --docker-clients need a non-zero cgroup id\n");
+        return 2;
+    }
+    if (siblings_path && snprintf(procs_path, sizeof(procs_path), "%s_procs", siblings_path)
+                             >= (int)sizeof(procs_path)) {
+        fprintf(stderr, "--siblings-map path too long\n");
         return 2;
     }
     if (enforce && !target) {
@@ -295,14 +307,25 @@ int main(int argc, char **argv)
         fprintf(stderr, "failed to set the block rules\n");
         goto out;
     }
+    if (docker_clients) {
+        __u32 on = 1;
+
+        if (bpf_map__update_elem(skel->maps.docker_clients, &key, sizeof(key),
+                                 &on, sizeof(on), BPF_ANY)) {
+            fprintf(stderr, "failed to enable --docker-clients\n");
+            goto out;
+        }
+    }
     if (siblings_path) {
-        unlink(siblings_path);   /* a stale pin from an earlier run */
-        if (bpf_map__pin(skel->maps.sibling_cgroups, siblings_path)) {
-            fprintf(stderr, "failed to pin the sibling map at %s (is bpffs mounted?)\n",
+        unlink(siblings_path);   /* stale pins from an earlier run */
+        unlink(procs_path);
+        pinned = 1;
+        if (bpf_map__pin(skel->maps.sibling_cgroups, siblings_path) ||
+            bpf_map__pin(skel->maps.procs, procs_path)) {
+            fprintf(stderr, "failed to pin the maps at %s[_procs] (is bpffs mounted?)\n",
                     siblings_path);
             goto out;
         }
-        pinned = 1;
     }
     if (collect_bpf__attach(skel)) {
         fprintf(stderr, "failed to attach the tracepoints\n");
@@ -349,12 +372,14 @@ int main(int argc, char **argv)
 
 usage:
     fprintf(stderr, "usage: %s [--enforce [--rules docker-sock,mount,nsenter] [--block-nsenter]] "
-            "[--siblings-map PATH] [cgroup-id]\n", argv[0]);
+            "[--siblings-map PATH] [--docker-clients] [cgroup-id]\n", argv[0]);
     return 2;
 
 out:
-    if (pinned)
+    if (pinned) {
         unlink(siblings_path);
+        unlink(procs_path);
+    }
     ring_buffer__free(rb);
     collect_bpf__destroy(skel);
     return err;

@@ -78,6 +78,15 @@ struct {
     __type(value, struct ap_proc);
 } procs SEC(".maps");
 
+/* [0] != 0: also report connects to the standard Docker socket paths from processes that are
+ * not watched (lineage_root 0), so user space can tell who else talks to the daemon. */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u32);
+} docker_clients SEC(".maps");
+
 static __always_inline __u64 target_id(void)
 {
     __u32 key = 0;
@@ -452,17 +461,42 @@ static __noinline int handle_execve_exit(long ret)
     return 0;
 }
 
+/* sun_path is /var/run/docker.sock or /run/docker.sock */
+static __always_inline int is_std_docker_sock(const char *user_path)
+{
+    char p[24] = {};
+    int var_run = 1, run = 1;
+
+    if (bpf_probe_read_user_str(p, sizeof(p), user_path) <= 0)
+        return 0;
+    for (int i = 0; i < 21; i++)
+        if (p[i] != "/var/run/docker.sock"[i])
+            var_run = 0;
+    for (int i = 0; i < 17; i++)
+        if (p[i] != "/run/docker.sock"[i])
+            run = 0;
+    return var_run || run;
+}
+
 static __noinline int handle_connect(unsigned long arg1)
 {
     __u64 cgid = bpf_get_current_cgroup_id();
     const void *uaddr = (const void *)arg1;
     __u16 family = 0;
     struct inflight *f;
-    __u32 root;
+    __u32 root, key = 0, *clients;
+    int foreign = 0;
 
-    if (!watched_root(cgid, bpf_get_current_pid_tgid() >> 32, &root))
-        return 0;
+    if (!watched_root(cgid, bpf_get_current_pid_tgid() >> 32, &root)) {
+        clients = bpf_map_lookup_elem(&docker_clients, &key);
+        if (!clients || !*clients)
+            return 0;
+        foreign = 1;
+        root = 0;
+    }
     if (bpf_probe_read_user(&family, sizeof(family), uaddr) || family != AF_UNIX_FAMILY)
+        return 0;
+    if (foreign && !is_std_docker_sock((const char *)uaddr + 2))
         return 0;
     f = begin(thread_key(), AP_EV_CONNECT, cgid, root);
     if (!f)
