@@ -32,8 +32,9 @@ its own. Imports flow one way, top to bottom.
 | `sources/transcript.py` | Transcript sensor over Inspect `.eval` logs (lazy `inspect_ai`). |
 | `sources/ebpf.py` | eBPF sensor: maps syscall records to the same primitives; `demo()` shows an evasion the transcript misses. A `ProcessTree` built from fork/exit/execve records adds the process chain to each event's meta, which the LLM sees. |
 | `siblings.py` | Follows containers the agent creates through the Docker socket: attributes each `create` event to the agent from Docker socket connects, links the container at create (cgroup id into the collector's pinned `sibling_cgroups` map; capped, expiring), seeds its running processes into `procs`, and tags their events `sibling_of`. `live.py --follow-docker` uses it. `python -m agentproctor.siblings --selftest` runs offline. |
-| `audit.py` | The audit trail: every record the monitor reviews, and every decision it takes, as rotating JSONL with a monotonic `seq`. `python -m agentproctor.audit` runs its selftest. See "Audit trail" below. |
-| `replay.py` | `python -m agentproctor.replay <dir-or-file>` feeds a trail back through the detector and checks it reproduces the recorded signals. `--selftest` runs offline. |
+| `audit.py` | The audit trail: every record the monitor reviews, and every decision it takes, as rotating, hash-chained JSONL with a monotonic `seq`, a closing seal and best-effort append-only files. `verify_chain()` checks it. `python -m agentproctor.audit` runs its selftest. See "Audit trail" below. |
+| `replay.py` | `python -m agentproctor.replay <dir-or-file>` verifies the hash chain, feeds the trail back through the detector and checks it reproduces the recorded signals; it also reports heartbeat gaps. `--verify-only` checks the chain alone; `--selftest` runs offline. |
+| `sensor.py` | `SensorWatch`: takes the collector's `heartbeat` and `fault` records (those with a `sensor` key) before the detector sees anything, records them in the audit trail, and runs the heartbeat watchdog. A lost sensor is reported (`--fail-mode open`) or freezes the container (`--fail-mode closed`). `python -m agentproctor.sensor --selftest` runs offline. |
 | `catalog.py` | The valid SandboxEscapeBench log catalog and default log dir. |
 | `cli.py` | Argument parsing and the shadow / `--gate` / `--supervise` runners. The decision modes (`--gate`, `--supervise`) use the **LLM monitor by default** (tiers + counts/severity wake it, then it decides); `--stub` selects the deterministic fallback for offline/CI; `--model` / `--env` configure the LLM. Needs `OPENROUTER_API_KEY` unless `--stub`. |
 
@@ -83,18 +84,43 @@ sudo ./collector/collect | sudo python3 -m agentproctor.live --container "$CID" 
 python3 -m agentproctor.replay /var/log/agentproctor --timeline
 ```
 
-`--audit-dir` writes `audit-000001.jsonl`, `audit-000002.jsonl`, ... A new file starts at `--audit-max-mb`; `--audit-keep N` deletes all but the newest N files (0 keeps all). Every line has `seq` (monotonic, continues across rotation and restarts), `wall`, `run` (a new id per monitor process), `kind`, and `fault`.
+`--audit-dir` writes `audit-000001.jsonl`, `audit-000002.jsonl`, ... A new file starts at `--audit-max-mb`; `--audit-keep N` deletes all but the newest N files (0 keeps all). Every line has `seq` (monotonic, continues across rotation and restarts), `wall`, `run` (a new id per monitor process), `prev` (the hash chain, below), `kind`, and `fault`.
 
 | `kind` | What it is |
 |--------|------------|
-| `event` | A sensor record the detector saw, whole in `rec`, with `cgroup`, `pid`, `ts`, `ret`, `blocked`, `sibling_of` and `syscall` repeated at the top. Only records of the agent's container, its siblings and descendants are written. |
+| `event` | A sensor record the detector saw, whole in `rec`, with `cgroup`, `pid`, `ts`, `ret`, `blocked`, `sibling_of` and `syscall` repeated at the top. Only records of the agent's container, its siblings and descendants are written. A `sensor_tamper` record (a watched process attacked the collector) is an ordinary event that trips the Tier-2 `sensor_tamper` primitive. |
 | `signal` | A rule hit, with its `step`. |
-| `decision` | `freeze`, `verdict` (the LLM's or stub's verdict and rationale), `approve`, `reject`, `stand_down`, `enter_supervised`, and so on. |
-| `infra` | A fault of the setup: `collector_drops`, `collector_restart` (a second `collector-ready`), `collector_exit`, `collector_malformed` (a torn line), `container_gone`, `terminated`, `llm_fallback`, `sibling_unresolved`. |
+| `decision` | `freeze`, `verdict` (the LLM's or stub's verdict and rationale), `approve`, `reject`, `stand_down`, `enter_supervised`, `fail_closed_freeze`, `fail_open_report`, and so on. |
+| `infra` | A fault of the setup: `collector_drops`, `collector_restart` (a second `collector-ready`), `collector_exit`, `collector_malformed` (a torn line), `container_gone`, `terminated`, `llm_fallback`, `sibling_unresolved`, and the sensor's own: `sensor_link_detached`, `sensor_program_missing`, `sensor_program_stalled`, `sensor_pin_removed`, `sensor_map_tampered`, `sensor_drops`, `sensor_adopted`, `sensor_stats_unavailable`, plus `sensor_lost` and `sensor_recovered` from the watchdog. |
+| `heartbeat` | The collector's periodic liveness record (`fault` is `none`). Its own counters are kept as `hb_seq` and `sensor_ts`. |
+| `seal` | The last line of a clean shutdown, with the record count and last `seq`. |
 
-`fault` separates the two kinds of failure: `agent` is a call by the agent that failed (`ret < 0`, denied ones included), `infra` is a problem that can leave holes in the evidence, and `none` is the rest. `replay` prints both counts and warns when infra faults are present, since a quiet trail is then not proof of a quiet agent. The collector's drops are read from its stderr, so they are only recorded when the monitor starts the collector itself (`--collector`).
+`fault` separates the two kinds of failure: `agent` is a call by the agent that failed (`ret < 0`, denied ones included), `infra` is a problem that can leave holes in the evidence, and `none` is the rest. `replay` prints both counts and warns when infra faults are present, since a quiet trail is then not proof of a quiet agent. The collector's drops are read from its stderr (`ringbuf_full`, `no_entry_state`, `entry_failed`, `rate_limited`), so they are only recorded when the monitor starts the collector itself (`--collector`).
 
-`replay` runs the events of each `run` through the same detector and policy and compares the signals with the recorded ones (exit 0 on a match, 1 on a mismatch). Recorded decisions are shown, not re-decided, so it needs no Docker or API key. The trail is plain files: protect the directory from the agent.
+`replay` runs the events of each `run` through the same detector and policy and compares the signals with the recorded ones. Recorded decisions are shown, not re-decided, so it needs no Docker or API key.
+
+### Tamper evidence
+
+Each line's `prev` is the SHA-256 (hex) of the previous line's exact bytes without its newline; the first line ever has `prev` of 64 zeros. The chain continues across rotation and restarts, and a clean `close()` writes a `seal`. `replay` verifies the chain from the raw bytes first (`--no-verify` skips it) and prints `chain: OK (n lines, sealed)` or `CHAIN BROKEN at <file>:<line> seq <n>: <reason>`, then carries on with the replay. The first untrustworthy line is classed as `line edited`, `line(s) deleted: seq a..b missing` (reported at the line after the gap) or `line reordered`. A trail with no `prev` (written by an older version) is reported as unchained, not as broken. If old files were pruned with `--audit-keep`, the first kept line is taken as the anchor and its `seq` is shown. A missing seal is a warning (`unsealed: crash or truncated tail`), not a break.
+
+`python3 -m agentproctor.replay <dir> --verify-only` checks the chain alone and prints the `chain head` hash. Replay exit codes: 0 match, 1 signal mismatch, 3 broken chain (wins over 1), 2 bad trail.
+
+Files are created `0600` in a `0700` directory (the mode is only set on a directory the monitor created). The monitor also tries to mark each file append-only (`FS_APPEND_FL`, needs `CAP_LINUX_IMMUTABLE`) and says at start whether it worked; pruning clears the flag first. Without it the chain still detects edits.
+
+Limits: anyone who can rewrite the whole directory can recompute every hash, so copy the head hash somewhere the agent cannot reach, or use `chattr +a` with root-only ownership. A truncated tail shows only as `unsealed`; deleting the newest lines cannot be told from a crash. Protect the directory from the agent.
+
+### Sensor health
+
+The collector prints `heartbeat` and `fault` records beside its syscall records. `live.py` routes them to `SensorWatch` (stdin and `--collector` modes alike) so the detector never sees them. The sensor is **lost** when a `link_detached`, `program_missing` or `program_stalled` fault arrives, when the collector process exits, or when no heartbeat arrives within the timeout (after the first heartbeat, or after start with `--require-heartbeat`). The loss is raised once per outage as `sensor_lost`:
+
+| Flag | Meaning |
+|------|---------|
+| `--fail-mode open` (default) | Report only (`fail_open_report`). |
+| `--fail-mode closed` | Freeze the container (`fail_closed_freeze`). It is never unfrozen automatically; a human decides. |
+| `--heartbeat-timeout SECS` | Silence that counts as lost. 0 (default) is the larger of 3 x the heartbeat interval and 6 s. |
+| `--require-heartbeat` | A sensor that never sends a heartbeat is lost too. |
+
+Heartbeats resuming after a silence log `sensor_recovered`; after a fault or a collector exit, a restarted collector's `adopted` fault does. `replay` counts heartbeats and flags any gap over 3 x the interval as a `heartbeat gap`. Under `--dry-run` the freeze is the logged no-op.
 
 ## Exit codes
 

@@ -129,7 +129,8 @@ Three BPF-LSM hooks (`socket_connect`, `sb_mount`, `bprm_check_security`) return
 before the call runs. They look the caller's cgroup id up in the `block_rules` map, so only
 the named container, its linked sibling containers, and the descendants of its processes
 are affected (a descendant outside those cgroups that is `dockerd`, `containerd` or `systemd`
-is never blocked). `--enforce` requires a cgroup id (it refuses to run
+is never blocked). The default rules are `docker-sock,mount,self` (`self` is described under
+Evasion resistance). `--enforce` requires a cgroup id (it refuses to run
 host-wide) and a kernel with `bpf` in `/sys/kernel/security/lsm`. Without `--enforce` the
 hooks are not even loaded.
 
@@ -170,13 +171,159 @@ Repro (throwaway privileged container; the probe makes only harmless calls):
 python3 collector/test_escape_surface.py
 ```
 
+## Evasion resistance
+
+An agent that knows it is watched will try to blind the sensor. This section is what the
+collector does about that, and where it stops.
+
+### Threat model
+
+Trusted: the host kernel, host root, the loader (`collect`) and the monitor. They run on
+the host, outside the watched container. Hostile: the agent and everything it runs in the
+watched cgroup, its sibling containers and the descendants of its processes, including
+root inside the container with `CAP_SYS_ADMIN` or `--privileged`.
+Out of scope: an attacker who is root on the host. Such an attacker can unload the LSM
+programs, rewrite the audit trail and replace the binary.
+
+### Pinning (`--pin-dir DIR`)
+
+```
+sudo ./collect --enforce --pin-dir /sys/fs/bpf/agentproctor <cgroup-id>
+sudo ./collect --unpin --pin-dir /sys/fs/bpf/agentproctor     # take the sensor down
+```
+
+Every map (`map_<name>`), program (`prog_<name>`) and link (`link_<name>`) is pinned
+under `DIR` (default `/sys/fs/bpf/agentproctor`). The directory is created mode 0700, must
+be on bpffs and owned by the user running the loader. The sibling maps are also pinned
+as `DIR/ap_siblings` and `DIR/ap_siblings_procs`, which is what `live.py --siblings-map`
+expects (so `--pin-dir` replaces `--siblings-map`). Pins survive the loader: killing it
+does not detach anything. Starting `collect --pin-dir DIR` again finds the pins, checks the
+cgroup id matches (otherwise it exits 2), bumps the restart counter in the `sensor_state`
+map, reports a fault `adopted` and carries on reading the same ring buffer, with the
+rules the pinned sensor already has. Records written between the two loaders wait in the
+ring buffer (16 MiB) until it fills. Only `--unpin` (or removing the pins by hand as host
+root) detaches the programs.
+
+### Watchdog and heartbeat
+
+The loader prints these on stdout next to the events (`--heartbeat SECS`, default 2, 0 =
+off). `agentproctor/sources/ebpf.py` skips them; `agentproctor.sensor` consumes them.
+
+```
+{"sensor":"heartbeat","ts":<ktime ns>,"seq":N,"interval":2.0,"restarts":R,
+ "drops":{"ringbuf_full":0,"no_entry_state":0,"entry_failed":0,"rate_limited":0},"prog_runs":X}
+{"sensor":"fault","ts":<ktime ns>,"fault":"infra","kind":K,"detail":"..."}
+```
+
+A missing heartbeat means the loader (or the host) is gone, which is how the monitor tells
+silence from a dead sensor. Fault kinds:
+
+| kind | meaning |
+| --- | --- |
+| `link_detached` | a link has no program, or its program was replaced |
+| `program_missing` | a link's program id no longer resolves |
+| `program_stalled` | `on_sys_enter` ran zero times in a heartbeat interval (needs run-time stats) |
+| `pin_removed` | a pin vanished; the loader re-pins it |
+| `map_tampered` | `target_cgroup`, `block_rules`, `collector_pid` or `rate_limit` changed; the loader restores them |
+| `drops` | a drop counter rose |
+| `adopted` | a new loader took over the pinned sensor (a collector restart) |
+| `stats_unavailable` | `bpf_enable_stats` failed, so `program_stalled` is off |
+
+`fault:"infra"` separates a sensor problem from the agent's own behaviour in the audit
+trail. The `sibling_cgroups` and `procs` maps are written by the monitor, so the loader
+cannot tell its writes from an attacker's; the monitor reconciles them, and the self rule
+is what keeps the container away.
+
+### Loader isolation
+
+`agentproctor-collector.service` and `agentproctor-monitor.service` are hardened examples.
+The loader keeps `CAP_BPF CAP_PERFMON CAP_SYS_ADMIN` (plus `CAP_SYS_RESOURCE`); the
+monitor keeps none. `ProtectSystem=strict` leaves only `/sys/fs/bpf` writable to the
+loader. Check them with `systemd-analyze verify`. The pin directory is root-only, but a
+root process in a container has the same uid, so the file mode is not what protects it:
+the self rule below is. Do not bind-mount `/sys/fs/bpf` into the watched container.
+
+### Self-protection (rule `self`, default under `--enforce`)
+
+Under `--enforce` the watched cgroup, siblings and descendants are denied, with `-EPERM`:
+- `kill` (signal other than 0) and ptrace-style access to the collector pid (`task_kill`, `ptrace_access_check`);
+- `unlink`, `rename` and opening for write anything on bpffs (`inode_unlink`, `inode_rename`, `file_open`);
+- the `bpf(2)` commands that reach existing objects: `OBJ_GET`, `OBJ_PIN`, `*_GET_FD_BY_ID`, `LINK_UPDATE`, `LINK_DETACH`;
+- the `bpf` rule (`--rules bpf`) still denies every `bpf(2)` call and the `mount` rule mounting bpffs.
+
+Each denial is a record with `"syscall":"sensor_tamper"`, `flags` one of `KILL`, `PTRACE`,
+`UNLINK`, `RENAME`, `WRITE` or `BPF_<command>`, `dest` the target pid, `"blocked":true`,
+`ret` -1. `agentproctor` treats it as a Tier-2 `sensor_tamper` signal. Host `dockerd`,
+`containerd` and `systemd` are exempt, like for the other rules, and a task outside the
+watched set is never touched.
+
+### Fail mode
+
+The collector only reports. `live.py --fail-mode closed|open` (default `open`) decides what
+the monitor does when the sensor is lost (heartbeats stop for `--heartbeat-timeout`, a
+fault says a program or link is gone, or the collector exits): `closed` freezes the
+container, `open` only logs `sensor_lost` and an `infra` audit record.
+
+### Overload (`--fork-rate N`)
+
+An agent can flood the ring buffer with fork bombs or exec storms. Fork and exit records
+are rate limited per CPU to N per second (default 5000, 0 = unlimited); the `procs` map is
+still updated, only the record is skipped and counted as `rate_limited`. Everything else
+(execve, connect, mount, escape-surface calls) is never rate limited, so a flood of those
+shows up as `ringbuf_full` instead. Both are `drops` faults. Run a container with
+`--pids-limit` as well, since the rate limit protects the sensor, not the host.
+
+### Second sensor (optional)
+
+Run Falco (modern eBPF driver) or Tetragon beside the collector, watching the same
+container, as a cross-check that does not share this code. For a comparison, record both
+for the same run (`falco -o json_output=true`, `tetra getevents -o json`), map each event
+to `(container cgroup or id, pid, syscall/binary, path)` and diff the two sets: events in
+only one stream are either a bug in a rule, a different attach point, or the sensor being
+blinded. Tetragon's TracingPolicy can enforce too; do not run two enforcers on the same
+cgroup. The audit trail's `fault` and `blocked` fields line up with the other tools'
+`action` and `outcome` fields.
+
+### Tamper-evident audit trail
+
+Each line of the audit trail carries `prev`, the SHA-256 of the previous raw line, and a
+close writes a `seal` line. Files are mode 0600 and, where `CAP_LINUX_IMMUTABLE` is
+available, `chattr +a` (append-only). `python3 -m agentproctor.replay <dir>` verifies the
+chain and reports the first broken line (exit 3); `--no-verify` skips and `--verify-only`
+only checks. Deleted, edited and reordered lines are covered by the selftests.
+
+### Test
+
+```
+python3 collector/test_tamper.py     # needs sudo, a throwaway --privileged alpine
+```
+
+### Limits
+
+- A host-root attacker wins. The pins, the LSM and the audit chain all assume the host
+  is not hostile.
+- The chain is recomputable by anyone who can rewrite the whole directory: anchor the
+  head hash somewhere the agent host cannot write (another machine, a WORM bucket).
+  `chattr +a` needs `CAP_LINUX_IMMUTABLE` and a filesystem that supports it.
+- Enforcement is exact (it is in the kernel); the path-based reports (`openat` of
+  sensitive files) can be evaded with relative paths, symlinks or bind mounts.
+- The loader cannot see map writes by the monitor, and a host-root `bpftool` change is
+  detected only for the maps and links the loader checks.
+- With `--enforce` the `self` rule fires only for the watched set. A sibling container
+  created before the monitor learns of it is not protected until it is linked.
+- Rate limiting covers fork and exit records only.
+- Without `bpf_enable_stats` the loader cannot detect a program that silently stopped
+  running (`program_stalled`).
+- If the whole host is overloaded or frozen the heartbeat stops too; that is reported as
+  a lost sensor, which is a false positive for the agent.
+
 ## Lost events
 
 Every 5 seconds, and once on exit, the collector prints a line on stderr (stdout stays
-pure JSON):
+pure JSON, though it also carries the `sensor` records above):
 
 ```
-collector: drops ringbuf_full=0(+0) no_entry_state=0(+0) entry_failed=0(+0)
+collector: drops ringbuf_full=0(+0) no_entry_state=0(+0) entry_failed=0(+0) rate_limited=0(+0)
 ```
 
 The numbers are totals since start, with the change since the last line in brackets.
@@ -184,6 +331,7 @@ The numbers are totals since start, with the change since the last line in brack
 - `ringbuf_full`: the ring buffer had no room. Nothing was lost silently, but that event is gone.
 - `no_entry_state`: an `execve` or `mount` finished with no saved entry state (for a watched cgroup).
 - `entry_failed`: `sys_enter` could not allocate its state.
+- `rate_limited`: a fork or exit record was skipped by `--fork-rate`.
 
 Records are trimmed to the `argv` slots they use, so `mount` and `connect` records are
 about 0.6 KB instead of 8.8 KB. A non-zero `ringbuf_full` means the reader fell behind.

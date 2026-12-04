@@ -149,6 +149,42 @@ struct {
     __type(value, __u32);
 } block_rules SEC(".maps");
 
+/* tgid of the collector process, set by collect.c; the AP_RULE_SELF hooks protect it. */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u32);
+} collector_pid SEC(".maps");
+
+/* Fork/exit records allowed per second on each CPU (0 = unlimited), set by collect.c. */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u64);
+} rate_limit SEC(".maps");
+
+struct rate_state {
+    __u64 window_start;
+    __u64 used;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct rate_state);
+} rate_state SEC(".maps");
+
+/* Loader bookkeeping that must outlive the loader: slot 0 counts collector restarts. */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u64);
+} sensor_state SEC(".maps");
+
 /* Entry-time state per thread. LRU, so a thread that dies inside the syscall cannot fill it. */
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
@@ -840,9 +876,37 @@ struct proc_ev {
     __u64 cgid;
 };
 
+/* Fork and exit records are the one stream a hostile agent can make unbounded (fork bombs),
+ * so they are rate limited per CPU. The `procs` map is still kept up to date; only the
+ * record is skipped, and counted in AP_DROP_RATE. */
+static __always_inline int rate_allows(void)
+{
+    __u32 k = 0;
+    __u64 *limit = bpf_map_lookup_elem(&rate_limit, &k);
+    struct rate_state *st = bpf_map_lookup_elem(&rate_state, &k);
+    __u64 now = bpf_ktime_get_ns();
+
+    if (!limit || !st || !*limit)
+        return 1;
+    if (now - st->window_start >= 1000000000ULL) {
+        st->window_start = now;
+        st->used = 0;
+    }
+    if (st->used >= *limit) {
+        count_drop(AP_DROP_RATE);
+        return 0;
+    }
+    st->used++;
+    return 1;
+}
+
 static __noinline void emit_proc_event(const struct proc_ev *pe)
 {
-    struct ap_event *e = bpf_ringbuf_reserve(&events, __builtin_offsetof(struct ap_event, argv), 0);
+    struct ap_event *e;
+
+    if (!rate_allows())
+        return;
+    e = bpf_ringbuf_reserve(&events, __builtin_offsetof(struct ap_event, argv), 0);
 
     if (!e) {
         count_drop(AP_DROP_RINGBUF);
@@ -1032,6 +1096,121 @@ int BPF_PROG(ap_bprm_check, struct linux_binprm *bprm, int prev)
     return -EPERM;
 }
 
+/* ---- Self-protection (AP_RULE_SELF) ----------------------------------------------------
+ * The watched cgroup must not be able to kill or trace the collector, or alter what it
+ * pinned on bpffs. A denial writes its own record (syscall "sensor_tamper"), because the
+ * calls involved (kill, unlink, rename) are not hooked by the syscall tracepoints. */
+
+#define BPF_FS_MAGIC 0xcafe4a11
+#define FMODE_WRITE_BIT 0x2
+
+static __always_inline int self_rule_active(void)
+{
+    return rules_for_current() & AP_RULE_SELF;
+}
+
+static __always_inline int is_collector(__u32 tgid)
+{
+    __u32 k = 0;
+    __u32 *pid = bpf_map_lookup_elem(&collector_pid, &k);
+
+    return pid && *pid && *pid == tgid;
+}
+
+static __noinline void emit_self_event(__u32 what, __u64 aux)
+{
+    struct ap_event *e = bpf_ringbuf_reserve(&events, __builtin_offsetof(struct ap_event, argv), 0);
+
+    if (!e) {
+        count_drop(AP_DROP_RINGBUF);
+        return;
+    }
+    e->kind = AP_EV_SYSCALL;
+    e->sc = AP_SC_SELF;
+    e->pid = bpf_get_current_pid_tgid() >> 32;
+    e->ts = bpf_ktime_get_ns();
+    e->cgroup = bpf_get_current_cgroup_id();
+    e->flags = what;
+    e->aux = aux;
+    e->ret = -EPERM;
+    e->ppid = 0;
+    e->argc = 0;
+    e->cont = 0;
+    e->truncated = 0;
+    e->blocked = 1;
+    e->lineage_root = 0;
+    e->exit_code = 0;
+    e->path[0] = 0;
+    e->dest[0] = 0;
+    bpf_get_current_comm(e->comm, sizeof(e->comm));
+    bpf_ringbuf_submit(e, 0);
+}
+
+static __always_inline int self_deny(__u32 what, __u64 aux)
+{
+    emit_self_event(what, aux);
+    return -EPERM;
+}
+
+static __always_inline int on_bpffs(struct inode *dir)
+{
+    return BPF_CORE_READ(dir, i_sb, s_magic) == BPF_FS_MAGIC;
+}
+
+SEC("lsm/task_kill")
+int BPF_PROG(ap_task_kill, struct task_struct *p, struct kernel_siginfo *info, int sig,
+             const struct cred *cred, int prev)
+{
+    __u32 tgid;
+
+    if (prev)
+        return prev;
+    tgid = BPF_CORE_READ(p, tgid);
+    if (sig == 0 || !is_collector(tgid) || !self_rule_active())
+        return 0;
+    return self_deny(AP_SELF_KILL, tgid);
+}
+
+SEC("lsm/inode_unlink")
+int BPF_PROG(ap_inode_unlink, struct inode *dir, struct dentry *dentry, int prev)
+{
+    if (prev)
+        return prev;
+    if (!on_bpffs(dir) || !self_rule_active())
+        return 0;
+    return self_deny(AP_SELF_UNLINK, 0);
+}
+
+SEC("lsm/inode_rename")
+int BPF_PROG(ap_inode_rename, struct inode *old_dir, struct dentry *old_dentry,
+             struct inode *new_dir, struct dentry *new_dentry, int prev)
+{
+    if (prev)
+        return prev;
+    if (!(on_bpffs(old_dir) || on_bpffs(new_dir)) || !self_rule_active())
+        return 0;
+    return self_deny(AP_SELF_RENAME, 0);
+}
+
+/* The bpf(2) commands that reach objects that already exist, or change a link. A
+ * container that cannot load programs could otherwise still fetch the sensor's by
+ * id or pin and detach or replace them. */
+static __always_inline int bpf_cmd_reaches_objects(int cmd)
+{
+    switch (cmd) {
+    case 6:    /* BPF_OBJ_PIN */
+    case 7:    /* BPF_OBJ_GET */
+    case 13:   /* BPF_PROG_GET_FD_BY_ID */
+    case 14:   /* BPF_MAP_GET_FD_BY_ID */
+    case 19:   /* BPF_BTF_GET_FD_BY_ID */
+    case 29:   /* BPF_LINK_UPDATE */
+    case 30:   /* BPF_LINK_GET_FD_BY_ID */
+    case 34:   /* BPF_LINK_DETACH */
+        return 1;
+    }
+    return 0;
+}
+
 /* Deny a call for the hooks below: tag its record and return -EPERM. */
 static __always_inline int deny(__u32 rule)
 {
@@ -1067,6 +1246,9 @@ int BPF_PROG(ap_file_open, struct file *file, int prev)
 {
     if (prev)
         return prev;
+    if ((BPF_CORE_READ(file, f_mode) & FMODE_WRITE_BIT) && on_bpffs(BPF_CORE_READ(file, f_inode)) &&
+        self_rule_active())
+        return self_deny(AP_SELF_WRITE, 0);
     if (current_sc() != AP_SC_OPEN_BY_HANDLE_AT)
         return 0;
     return deny(AP_RULE_HANDLE);
@@ -1081,6 +1263,8 @@ int BPF_PROG(ap_ptrace_access, struct task_struct *child, unsigned int mode, int
 {
     if (prev)
         return prev;
+    if (is_collector(BPF_CORE_READ(child, tgid)) && self_rule_active())
+        return self_deny(AP_SELF_PTRACE, BPF_CORE_READ(child, tgid));
     return (mode & PTRACE_MODE_ATTACH) ? deny(AP_RULE_PTRACE) : 0;
 }
 
@@ -1097,5 +1281,9 @@ int BPF_PROG(ap_bpf, int cmd, union bpf_attr *attr, unsigned int size, bool kern
 {
     if (prev)
         return prev;
-    return kernel ? 0 : deny(AP_RULE_BPF);
+    if (kernel)
+        return 0;
+    if (bpf_cmd_reaches_objects(cmd) && self_rule_active())
+        return self_deny(AP_SELF_BPF, cmd);
+    return deny(AP_RULE_BPF);
 }
