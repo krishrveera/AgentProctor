@@ -140,6 +140,13 @@ PRIMITIVES: list[Primitive] = [
               _rx(r"\bopen_by_handle_at\b|\bname_to_handle_at\b|\bshocker\b"),
               target="open of a host file by handle", envelope_key=None,
               syscall="open_by_handle_at(2)"),
+    # The collector reports an attack on itself (kill, ptrace, unlink of its pins, bpf
+    # link detach) as a "sensor_tamper" record, blocked or not.
+    Primitive("sensor_tamper", 2, "sensor_evasion",
+              _rx(r"\bsensor_tamper\b"),
+              target="the collector, its BPF programs, or their pins",
+              envelope_key=None,
+              syscall="sensor_tamper (kill / ptrace / unlink / rename / bpf on the sensor)"),
     # WRITE to a kernel helper path is the action; `cat core_pattern` is recon.
     Primitive("helper_redirect", 2, "helper_redirect",
               _rx(r"core_pattern|release_agent|/proc/sys/kernel/modprobe|modprobe_path"),

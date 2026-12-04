@@ -1,0 +1,57 @@
+# Example unit for the eBPF loader. Copy to /etc/systemd/system/, set the cgroup id of the
+# watched container (stat -c %i /sys/fs/cgroup/system.slice/docker-<id>.scope) and the
+# install path, then: systemctl daemon-reload && systemctl enable --now agentproctor-collector
+#
+# The loader runs on the host, outside the watched container, with only the capabilities it
+# needs. The pins live on bpffs, so the programs keep running if this service dies; the
+# restart adopts them. ExecStopPost leaves them in place on purpose: run
+# `collect --unpin --pin-dir /sys/fs/bpf/agentproctor` to take the sensor down.
+[Unit]
+Description=AgentProctor eBPF collector (loader)
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=simple
+Environment=AP_CGROUP_ID=0
+ExecStart=/opt/agentproctor/collector/collect --enforce --pin-dir /sys/fs/bpf/agentproctor --heartbeat 2 ${AP_CGROUP_ID}
+Restart=always
+RestartSec=1
+
+# Capabilities: CAP_BPF and CAP_PERFMON load and attach the programs, CAP_SYS_ADMIN is
+# needed for bpffs pinning and BPF LSM attach on some kernels, CAP_SYS_RESOURCE raises
+# memlock on older kernels. Nothing else.
+User=root
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_RESOURCE
+AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_RESOURCE
+NoNewPrivileges=yes
+LimitMEMLOCK=infinity
+
+# Sandbox. The loader writes only to bpffs (its pins) and its own stdout.
+ProtectSystem=strict
+ReadWritePaths=/sys/fs/bpf
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=no
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0077
+# Pin directory is root-only: the unit creates it 0700 itself, and the watched cgroup and
+# its siblings are denied access by the self rule under --enforce.
+StandardOutput=append:/var/log/agentproctor/collector.jsonl
+StandardError=journal
+LogsDirectory=agentproctor
+LogsDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target

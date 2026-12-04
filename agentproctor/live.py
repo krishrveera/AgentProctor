@@ -152,10 +152,13 @@ class JsonlLogger:
 
 
 def records_from_stream(stream: Iterable[str],
-                        on_other: Optional[Callable[[str], None]] = None) -> Iterator[dict]:
+                        on_other: Optional[Callable[[str], None]] = None,
+                        on_sensor: Optional[Callable[[dict], None]] = None) -> Iterator[dict]:
     """Parse JSONL from a text stream, skipping blank/malformed lines (a live
     collector occasionally emits partial lines). `on_other` is told about each
-    non-blank line that is not a JSON object, such as `collector-ready`."""
+    non-blank line that is not a JSON object, such as `collector-ready`. `on_sensor`
+    takes the collector's own health records (those with a "sensor" key) instead of
+    letting them into the event stream."""
     for line in stream:
         line = line.strip()
         if not line:
@@ -167,6 +170,9 @@ def records_from_stream(stream: Iterable[str],
                 on_other(line)
             continue
         if isinstance(rec, dict):
+            if on_sensor and "sensor" in rec:
+                on_sensor(rec)
+                continue
             yield rec
         elif on_other:
             on_other(line)
@@ -182,7 +188,7 @@ def audited(records: Iterable[dict], audit) -> Iterator[dict]:
 
 
 DROPS_RX = re.compile(r"drops ringbuf_full=(\d+)\(\+(\d+)\) no_entry_state=(\d+)\(\+(\d+)\) "
-                      r"entry_failed=(\d+)\(\+(\d+)\)")
+                      r"entry_failed=(\d+)\(\+(\d+)\)(?: rate_limited=(\d+)\(\+(\d+)\))?")
 
 
 class CollectorWatch:
@@ -213,9 +219,11 @@ class CollectorWatch:
         if m:
             total = list(map(int, m.group(1, 3, 5)))
             delta = list(map(int, m.group(2, 4, 6)))
-            if any(delta):
+            rate_limited, new_rate_limited = int(m.group(7) or 0), int(m.group(8) or 0)
+            if any(delta) or new_rate_limited:
                 self.audit.infra("collector_drops", ringbuf_full=total[0], no_entry_state=total[1],
-                                 entry_failed=total[2], new_lost=sum(delta))
+                                 entry_failed=total[2], rate_limited=rate_limited,
+                                 new_lost=sum(delta) + new_rate_limited)
 
     def pump_stderr(self, stream) -> None:
         for line in stream:
@@ -575,6 +583,15 @@ def main(argv=None):
                     help="rotate the audit file at this size")
     ap.add_argument("--audit-keep", type=int, default=0,
                     help="audit files to keep (0 = all)")
+    ap.add_argument("--fail-mode", choices=("open", "closed"), default="open",
+                    help="when the sensor is lost (heartbeats stop, a program is detached, "
+                         "the collector exits): open = report only, closed = freeze the "
+                         "container (default %(default)s)")
+    ap.add_argument("--heartbeat-timeout", type=float, default=0.0, metavar="SECS",
+                    help="silence that counts as a lost sensor (0 = max(3 x the heartbeat "
+                         "interval, 6s))")
+    ap.add_argument("--require-heartbeat", action="store_true",
+                    help="treat a sensor that never sends a heartbeat as lost, too")
     ap.add_argument("--dry-run", action="store_true",
                     help="log pause/unpause but do not actually pause (for testing)")
     ap.add_argument("--cgroup-id", type=int,
@@ -627,6 +644,11 @@ def main(argv=None):
         from .audit import AuditTrail
         audit = AuditTrail(args.audit_dir, int(args.audit_max_mb * 1024 * 1024), args.audit_keep)
     logger = JsonlLogger(args.log, audit=audit)
+    if audit:
+        audit.ensure_open()
+        logger.emit("audit_started", f"audit files are "
+                    f"{'append-only' if audit.append_only else 'NOT append-only'}",
+                    dir=str(audit.dir), append_only=audit.append_only)
     detector = Detector(envelope=set())
     # The supervised driver uses the count-and-severity policy, where the rules review
     # every event and the LLM wakes on the score. The phase-0 driver keeps its own.
@@ -657,6 +679,14 @@ def main(argv=None):
     def tagged(stream):
         return follower.tag(stream) if follower else stream
 
+    sensor = None
+    if not args.demo:
+        from .sensor import SensorWatch
+        sensor = SensorWatch(audit, args.container or "demo", pause, args.fail_mode,
+                             args.heartbeat_timeout or None, log=logger.emit,
+                             require=args.require_heartbeat)
+    on_sensor = sensor.on_record if sensor else None
+
     def records():
         if args.demo:
             from .sources.ebpf import DEMO_RECORDS
@@ -670,14 +700,18 @@ def main(argv=None):
                 threading.Thread(target=watch.pump_stderr, args=(proc.stderr,),
                                  daemon=True).start()
 
-                def stdout_records():
-                    yield from records_from_stream(proc.stdout, other)
-                    watch.on_exit(proc.wait())
-                return assemble_execs(tagged(stdout_records()))
-            return assemble_execs(tagged(records_from_stream(proc.stdout)))
-        return assemble_execs(tagged(records_from_stream(sys.stdin, other)))
+            def stdout_records():
+                yield from records_from_stream(proc.stdout, other, on_sensor)
+                code = proc.wait()
+                if watch:
+                    watch.on_exit(code)
+                sensor.notify_collector_exit(code)
+            return assemble_execs(tagged(stdout_records()))
+        return assemble_execs(tagged(records_from_stream(sys.stdin, other, on_sensor)))
 
     docker_events = follower.watch_docker_events() if follower else None
+    if sensor:
+        sensor.start()
     try:
         if args.decisive_only:
             monitor = LiveMonitor(
@@ -704,6 +738,8 @@ def main(argv=None):
                 exec_refs=container_refs(args.container) if args.container else None)
             res = sup.run(records())
     finally:
+        if sensor:
+            sensor.stop()
         if follower:
             docker_events.terminate()
             follower.siblings.clear()

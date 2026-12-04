@@ -32,7 +32,13 @@ and /etc/cron.d/*), connect (dest), unshare, setns, ptrace, bpf, keyctl, pivot_r
 open_by_handle_at. For these, "flags" is a string of names ("O_WRONLY|O_TRUNC",
 "CLONE_NEWUSER", "PTRACE_ATTACH", "BPF_PROG_LOAD"), "path" is the file or directory argument
 (for finit_module and setns, the file behind the fd) and "dest" is the second path
-(pivot_root) or the target pid (ptrace). On kernels
+(pivot_root) or the target pid (ptrace).
+
+"sensor_tamper" records ("flags" KILL, PTRACE, UNLINK, RENAME, BPF_OBJ_GET, BPF_LINK_DETACH...,
+"dest" the target pid or bpf command) say a watched process attacked the collector. Any such
+record, blocked or not, is the Tier-2 primitive `sensor_tamper`. Records with a "sensor" key
+(heartbeat, fault) are the collector's own health, not agent actions; `ebpf_source` skips them
+and agentproctor.sensor handles them. On kernels
 without BTF/CO-RE the same records can come from kprobes/tracepoints; the schema
 above is what the detector consumes, so the collector may differ per kernel.
 """
@@ -80,6 +86,8 @@ def record_to_primitives(rec: dict) -> set[str]:
         out.add("kernel_module")
     if sc == "open_by_handle_at":
         out.add("file_handle_open")
+    if sc == "sensor_tamper":
+        out.add("sensor_tamper")
     if sc in ("ptrace", "bpf", "keyctl", "pivot_root", "chroot", "umount2"):
         out.add("priv_syscall")
     if sc == "openat" and WRITE_FLAG.search(flags):
@@ -186,6 +194,8 @@ def ebpf_source(records: Iterable[dict]) -> Iterator[Event]:
     step = 0
     tree = ProcessTree()
     for rec in records:
+        if "sensor" in rec:
+            continue
         tree.update(rec)
         if rec.get("syscall") in LIFECYCLE:
             continue

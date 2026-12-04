@@ -1,0 +1,52 @@
+# Example unit for the monitor (python3 -m agentproctor.live). It reads the collector's
+# JSONL, writes the hash-chained audit trail, and freezes the container through the Docker
+# socket. It runs on the host, not in the watched container. Set the container name and the
+# cgroup id, and put OPENROUTER_API_KEY in /etc/agentproctor/env (mode 0600, root).
+#
+# --fail-mode closed freezes the container if the sensor is lost; the default (open) only
+# reports it. The audit directory is root-only; replay verifies the chain.
+[Unit]
+Description=AgentProctor monitor
+After=docker.service agentproctor-collector.service
+Wants=agentproctor-collector.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/agentproctor
+EnvironmentFile=-/etc/agentproctor/env
+Environment=AP_CONTAINER=agent AP_CGROUP_ID=0
+ExecStart=/usr/bin/python3 -m agentproctor.live --container ${AP_CONTAINER} --cgroup-id ${AP_CGROUP_ID} \
+    --collector "tail -n +1 -F /var/log/agentproctor/collector.jsonl" \
+    --audit-dir /var/lib/agentproctor/audit --fail-mode closed --require-heartbeat
+Restart=always
+RestartSec=2
+
+# The monitor needs no kernel privileges; it talks to dockerd over its socket.
+User=root
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/agentproctor /var/log/agentproctor
+StateDirectory=agentproctor
+StateDirectoryMode=0700
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

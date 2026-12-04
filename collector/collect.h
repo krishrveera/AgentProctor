@@ -41,7 +41,17 @@ enum ap_sc {
     AP_SC_CHROOT,             /* path */
     AP_SC_UMOUNT2,            /* path = target, flags = MNT_* */
     AP_SC_OPENAT,             /* path, flags = O_*; only paths under /proc/sys or /etc/cron.d, release_agent, /proc/self/exe */
+    AP_SC_SELF,               /* "sensor_tamper": an LSM denial that protects the collector; flags = enum ap_self, aux = pid or bpf command */
     AP_NSC,
+};
+
+enum ap_self {
+    AP_SELF_KILL = 1,         /* signal to the collector (aux = its pid) */
+    AP_SELF_PTRACE,           /* ptrace-style access to the collector (aux = its pid) */
+    AP_SELF_UNLINK,           /* unlink of a path on bpffs */
+    AP_SELF_RENAME,           /* rename of a path on bpffs */
+    AP_SELF_BPF,              /* bpf(2) command that reaches existing objects (aux = command) */
+    AP_SELF_WRITE,            /* open for write of a file on bpffs */
 };
 
 /* Bits of a cgroup's entry in the `block_rules` map: what the LSM hooks deny there. */
@@ -52,13 +62,15 @@ enum ap_sc {
 #define AP_RULE_HANDLE       (1u << 4)   /* open_by_handle_at */
 #define AP_RULE_PTRACE       (1u << 5)   /* ptrace attach and traceme (and /proc/pid/mem, process_vm_*) */
 #define AP_RULE_BPF          (1u << 6)   /* any bpf(2) call */
+#define AP_RULE_SELF         (1u << 7)   /* protect the collector: signals, ptrace, bpffs unlink/rename/write, bpf object access */
 
 /* Slots of the `drops` counter map: why an event was lost. */
 enum ap_drop {
     AP_DROP_RINGBUF = 0,   /* the ring buffer was full (a reserve or output failed) */
     AP_DROP_NO_STATE = 1,  /* sys_exit found no saved entry state for an execve or mount */
     AP_DROP_ENTRY = 2,     /* sys_enter could not create its entry state */
-    AP_NDROP = 3,
+    AP_DROP_RATE = 3,      /* a fork or exit record was skipped by the rate limit (--fork-rate) */
+    AP_NDROP = 4,
 };
 
 /* Records are sent trimmed: an ap_event carries only the argv slots it uses, so its size is

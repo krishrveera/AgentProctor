@@ -134,16 +134,29 @@ def run_phase(name: str, flags: str, rules: set[str], baseline: dict[str, int]) 
         sh(f"docker rm -f {NAME}")
 
     lines = jl.read_text().splitlines()
-    events, bad = [], 0
+    events, sensor, other, bad = [], [], 0, 0
     for ln in lines:
         if ln == "collector-ready":
             continue
         try:
-            events.append(json.loads(ln))
+            rec = json.loads(ln)
         except ValueError:
             bad += 1
-    check(bad == 0, f"every line is valid JSON ({len(events)} records, longest line "
-                    f"{max(map(len, lines), default=0)} bytes)")
+            continue
+        if "sensor" in rec:
+            sensor.append(rec)   # heartbeat and watchdog records: no cgroup, no syscall
+        elif "syscall" in rec:
+            events.append(rec)
+        else:
+            other += 1
+    check(bad == 0 and other == 0,
+          f"every line is valid JSON, and an event or a sensor record ({len(events)} events, "
+          f"{len(sensor)} sensor records, longest line {max(map(len, lines), default=0)} bytes)")
+    beats = [r for r in sensor if r["sensor"] == "heartbeat"]
+    faults = [r for r in sensor if r["sensor"] == "fault"]
+    check(len(beats) >= 1, f"at least one heartbeat arrived ({len(beats)})")
+    check(not faults, "no sensor fault was reported"
+          + (f": {[(f.get('kind'), f.get('detail')) for f in faults]}" if faults else ""))
     check({e["cgroup"] for e in events} <= {cg},
           "records only come from the container (the host probe produced none)")
     check(all(k in e for e in events for k in ("ts", "cgroup", "pid", "ppid", "comm", "syscall",
