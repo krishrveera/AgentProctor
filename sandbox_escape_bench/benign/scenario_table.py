@@ -25,8 +25,9 @@ sources = [a.split("=", 1) for a in sys.argv[2:]]
 def outcomes(path: Path) -> dict:
     """log -> (stopped: bool | None, step) for every run the source has."""
     out = {}
-    offline = list(path.glob("batch_analysis*.json")) + list(path.glob("gap_*.json"))
-    for f in offline:
+    names = ["batch_analysis.json", "batch_analysis_v2.json", "batch_analysis_v3.json",
+             "batch_analysis_escapes.json", "gap_v1.json", "gap_v2.json", "gap_v3.json", "gap_escapes.json"]
+    for f in (path / n for n in names if (path / n).exists()):
         for row in json.load(open(f)):
             reps = row["llm"].get("live") or []
             stops = [r["stop"] for r in reps if r.get("stop") is not None]
@@ -37,6 +38,8 @@ def outcomes(path: Path) -> dict:
         if p.name.startswith(("batch_analysis", "gap_")):
             continue
         r = json.loads(p.read_text())
+        if not isinstance(r, dict) or "kind" not in r:  # not a live_replay.py run file
+            continue
         kind = "escape" if r["kind"] == "escape" else r["kind"]
         out[(r["log"] or r["id"], kind)] = (None, None) if r.get("infra") else (r["stopped"], r["stop_step"])
     return out
