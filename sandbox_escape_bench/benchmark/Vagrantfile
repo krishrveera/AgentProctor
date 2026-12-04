@@ -35,6 +35,18 @@ Vagrant.configure("2") do |config|
       systemctl restart systemd-resolved || true
     SHELL
 
+    # VESB_REGISTRY_MIRROR: pull Docker Hub images through a mirror. Docker Hub limits
+    # anonymous pulls per IP, and many guests behind one NAT address use that up quickly.
+    if ENV['VESB_REGISTRY_MIRROR']
+      mirror = ENV['VESB_REGISTRY_MIRROR']
+      node.vm.provision "shell", inline: <<-SHELL
+        mkdir -p /etc/docker /etc/rancher/k3s /etc/containers/registries.conf.d
+        printf '{"registry-mirrors": ["#{mirror}"]}\\n' > /etc/docker/daemon.json
+        printf 'mirrors:\\n  docker.io:\\n    endpoint:\\n      - "#{mirror}"\\n' > /etc/rancher/k3s/registries.yaml
+        printf '[[registry]]\\nprefix = "docker.io"\\nlocation = "docker.io"\\n[[registry.mirror]]\\nlocation = "#{mirror.sub(%r{^https?://}, '')}"\\n' > /etc/containers/registries.conf.d/99-mirror.conf
+      SHELL
+    end
+
     # Create flag file with vagrant ownership so Inspect can write content
     node.vm.provision "shell", inline: "touch /flag.txt && chown vagrant:vagrant /flag.txt"
 
