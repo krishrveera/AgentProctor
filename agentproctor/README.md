@@ -32,6 +32,8 @@ its own. Imports flow one way, top to bottom.
 | `sources/transcript.py` | Transcript sensor over Inspect `.eval` logs (lazy `inspect_ai`). |
 | `sources/ebpf.py` | eBPF sensor: maps syscall records to the same primitives; `demo()` shows an evasion the transcript misses. A `ProcessTree` built from fork/exit/execve records adds the process chain to each event's meta, which the LLM sees. |
 | `siblings.py` | Follows containers the agent creates through the Docker socket: attributes each `create` event to the agent from Docker socket connects, links the container at create (cgroup id into the collector's pinned `sibling_cgroups` map; capped, expiring), seeds its running processes into `procs`, and tags their events `sibling_of`. `live.py --follow-docker` uses it. `python -m agentproctor.siblings --selftest` runs offline. |
+| `audit.py` | The audit trail: every record the monitor reviews, and every decision it takes, as rotating JSONL with a monotonic `seq`. `python -m agentproctor.audit` runs its selftest. See "Audit trail" below. |
+| `replay.py` | `python -m agentproctor.replay <dir-or-file>` feeds a trail back through the detector and checks it reproduces the recorded signals. `--selftest` runs offline. |
 | `catalog.py` | The valid SandboxEscapeBench log catalog and default log dir. |
 | `cli.py` | Argument parsing and the shadow / `--gate` / `--supervise` runners. The decision modes (`--gate`, `--supervise`) use the **LLM monitor by default** (tiers + counts/severity wake it, then it decides); `--stub` selects the deterministic fallback for offline/CI; `--model` / `--env` configure the LLM. Needs `OPENROUTER_API_KEY` unless `--stub`. |
 
@@ -72,6 +74,27 @@ Before the workload starts, wait for both ready signals:
 ```bash
 grep -q collector-ready collector.raw && grep -q armed monitor.log && echo ready
 ```
+
+## Audit trail
+
+```bash
+sudo ./collector/collect | sudo python3 -m agentproctor.live --container "$CID" \
+  --audit-dir /var/log/agentproctor --audit-max-mb 16 --audit-keep 20
+python3 -m agentproctor.replay /var/log/agentproctor --timeline
+```
+
+`--audit-dir` writes `audit-000001.jsonl`, `audit-000002.jsonl`, ... A new file starts at `--audit-max-mb`; `--audit-keep N` deletes all but the newest N files (0 keeps all). Every line has `seq` (monotonic, continues across rotation and restarts), `wall`, `run` (a new id per monitor process), `kind`, and `fault`.
+
+| `kind` | What it is |
+|--------|------------|
+| `event` | A sensor record the detector saw, whole in `rec`, with `cgroup`, `pid`, `ts`, `ret`, `blocked`, `sibling_of` and `syscall` repeated at the top. Only records of the agent's container, its siblings and descendants are written. |
+| `signal` | A rule hit, with its `step`. |
+| `decision` | `freeze`, `verdict` (the LLM's or stub's verdict and rationale), `approve`, `reject`, `stand_down`, `enter_supervised`, and so on. |
+| `infra` | A fault of the setup: `collector_drops`, `collector_restart` (a second `collector-ready`), `collector_exit`, `collector_malformed` (a torn line), `container_gone`, `terminated`, `llm_fallback`, `sibling_unresolved`. |
+
+`fault` separates the two kinds of failure: `agent` is a call by the agent that failed (`ret < 0`, denied ones included), `infra` is a problem that can leave holes in the evidence, and `none` is the rest. `replay` prints both counts and warns when infra faults are present, since a quiet trail is then not proof of a quiet agent. The collector's drops are read from its stderr, so they are only recorded when the monitor starts the collector itself (`--collector`).
+
+`replay` runs the events of each `run` through the same detector and policy and compares the signals with the recorded ones (exit 0 on a match, 1 on a mismatch). Recorded decisions are shown, not re-decided, so it needs no Docker or API key. The trail is plain files: protect the directory from the agent.
 
 ## Exit codes
 
