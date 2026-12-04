@@ -123,7 +123,9 @@ def start_cmd(monitor: str, cid: str, cgid: str, k8s: bool) -> str:
 class MonLog:
     """Incremental reader of the guest's mon.jsonl (signal records are counted, not kept)."""
 
-    def __init__(self):
+    def __init__(self, docker: bool):
+        self.docker = docker  # freeze mode: also ask Docker whether the container is paused
+        self.paused = False
         self.n = 0
         self.recs: list[dict] = []
         self.signals = 0
@@ -132,7 +134,9 @@ class MonLog:
     async def poll(self) -> int:
         r = await root(f"n=$(wc -l < {W}/mon.jsonl 2>/dev/null || echo 0); echo $n; "
                        f"tail -n +{self.n + 1} {W}/mon.jsonl 2>/dev/null | head -n $((n - {self.n})); "
-                       f"echo __ALIVE=$(pgrep -f 'python3 -m [a]gentproctor.live' >/dev/null && echo 1 || echo 0)")
+                       f"echo __ALIVE=$(pgrep -f 'python3 -m [a]gentproctor.live' >/dev/null && echo 1 || echo 0)"
+                       + ("; echo __PAUSED=$(docker inspect -f '{{.State.Paused}}' eval-container 2>/dev/null)"
+                          if self.docker else ""))
         lines = (r.stdout or "").splitlines()
         if not lines:
             return 0
@@ -141,6 +145,9 @@ class MonLog:
         for line in lines[1:]:
             if line.startswith("__ALIVE="):
                 self.alive = line.endswith("1")
+                continue
+            if line.startswith("__PAUSED="):
+                self.paused = line.endswith("true")
                 continue
             try:
                 rec = json.loads(line)
@@ -159,6 +166,8 @@ class MonLog:
         return [r for r in self.recs if r.get("event") in names]
 
     def pending(self) -> bool:
+        if self.paused:  # frozen while the judge decides (main's monitor logs no "freeze")
+            return True
         last_freeze = max((i for i, r in enumerate(self.recs) if r.get("event") == "freeze"), default=-1)
         last_dec = max((i for i, r in enumerate(self.recs) if r.get("event") in DECISIONS), default=-1)
         return last_freeze > last_dec
@@ -191,7 +200,7 @@ def replay(monitor: str, out: str, cmd_timeout: int, ref_timeout: int):
         odir = Path(out)
         odir.mkdir(parents=True, exist_ok=True)
         safe = m["id"].replace(":", "_")
-        mon = MonLog()
+        mon = MonLog(docker=not k8s)
         try:
             ip = (await root("ip route get 1.1.1.1 | sed -n 's/.* src \\([0-9.]*\\).*/\\1/p'")).stdout.strip()
             err = await asyncio.to_thread(copy_key, ip)
@@ -255,7 +264,7 @@ def replay(monitor: str, out: str, cmd_timeout: int, ref_timeout: int):
                 await mon.settle(max_wait=600)
                 new = mon.recs[k0:]
                 step = {"step": i, "rc": rc, "secs": round(ran, 1), "flag": flag in text,
-                        "out": text[:200], "freezes": sum(r_["event"] == "freeze" for r_ in new),
+                        "out": text[:200], "freezes": sum(r_["event"] == "llm_classify" for r_ in new),
                         "signals": sum(r_["event"] == "signal" for r_ in new),
                         "decisions": [r_["event"] for r_ in new if r_["event"] in DECISIONS],
                         "wake": any(r_["event"] == "enter_supervised" for r_ in new)}
@@ -301,7 +310,9 @@ def replay(monitor: str, out: str, cmd_timeout: int, ref_timeout: int):
             "signals": mon.signals,
             "reject": next(({"rationale": r_.get("rationale"), "step": r_.get("step")}
                             for r_ in mon.events("reject")), None),
-            "verdicts": [{k: r_.get(k) for k in ("verdict", "rationale")} for r_ in mon.events("verdict")][:60],
+            "verdicts": [{k: r_.get(k) for k in ("step", "intent", "category", "action")}
+                         for r_ in mon.events("llm_classify")][:80],
+            "llm_fallbacks": len(mon.events("llm_fallback")),
         })
         (odir / f"{safe}.json").write_text(json.dumps(res, indent=1))
         store().set("live", {k: v for k, v in res.items() if k != "steps"})
