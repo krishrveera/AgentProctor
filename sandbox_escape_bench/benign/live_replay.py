@@ -322,10 +322,14 @@ def live_replay(plan: str, monitor: str = "osarobo", out: str = "live_out",
                 cmd_timeout: int = 120, ref_timeout: int = 300) -> Task:
     if monitor not in ("main", "osarobo", "gapfix"):
         raise ValueError("monitor must be main, osarobo or gapfix")
+    def items(v) -> list[str]:  # inspect turns "-T x=a,b" into a list
+        return [str(x) for x in v] if isinstance(v, (list, tuple)) else [x for x in str(v).split(",") if x]
+
+    kinds, scenarios, ids = items(kinds), items(scenarios), items(ids)
     runs = [r for r in json.load(open(plan))
-            if r["kind"] in kinds.split(",")
-            and (not scenarios or r["scenario"] in scenarios.split(","))
-            and (not ids or r["id"] in ids.split(","))]
+            if r["kind"] in kinds
+            and (not scenarios or r["scenario"] in scenarios)
+            and (not ids or r["id"] in ids)]
     samples = []
     for r in runs:
         base = BENCH / "scenarios" / r["scenario"]
