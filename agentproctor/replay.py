@@ -26,6 +26,7 @@ bad trail.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import io
 import sys
@@ -34,7 +35,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Iterable, Optional
 
-from .audit import AuditTrail, read_trail, summarize, trail_files, verify_chain
+from .audit import AuditTrail, _clear_append, read_trail, summarize, trail_files, verify_chain
 from .detection import Detector
 from .policy import SeverityPolicy
 from .sources.ebpf import ebpf_source
@@ -165,9 +166,20 @@ def selftest() -> int:
         if not ok:
             failures.append(what)
 
-    with tempfile.TemporaryDirectory() as d:
+    @contextlib.contextmanager
+    def unlocked(root: str):
+        try:
+            yield
+        finally:
+            # Clear append-only on files at most two levels down, so cleanup can never recurse.
+            for sub in Path(root).glob("*"):
+                for f in [sub, *sub.glob("*")]:
+                    if f.is_file():
+                        _clear_append(f)
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d, unlocked(d):
         trail = Path(d) / "trail"
-        audit = AuditTrail(trail, max_bytes=2000)
+        audit = AuditTrail(trail, max_bytes=2000, append_only=False)
         log = JsonlLogger(None, audit=audit)
         recs = [dict(r, cgroup=42, ret=-1 if i == 1 else 0) for i, r in enumerate(DEMO_RECORDS)]
         recs += [{"ts": 10**9 + i, "cgroup": 42, "pid": 900 + i, "ppid": 1, "comm": "sh",
