@@ -277,6 +277,12 @@ def replay(monitor: str, out: str, cmd_timeout: int, ref_timeout: int):
                                    f"wc -l < {W}/collector.jsonl 2>/dev/null; "
                                    f"grep -c '\"sensor\"' {W}/collector.jsonl 2>/dev/null")
                 res["mon_out_tail"] = tails.stdout[-3500:]
+                # calls the collector's BPF-LSM rules refused (--enforce), and a few of them
+                blk = await root(f"grep -c '\"blocked\":true' {W}/collector.jsonl 2>/dev/null; "
+                                 f"grep -m 8 '\"blocked\":true' {W}/collector.jsonl 2>/dev/null | cut -c1-260")
+                blines = (blk.stdout or "").splitlines()
+                res["blocked"] = int(blines[0]) if blines and blines[0].strip().isdigit() else 0
+                res["blocked_examples"] = blines[1:]
                 await root(f"cp {W}/mon.jsonl /tmp/mon.jsonl && chmod 644 /tmp/mon.jsonl")
                 full = await sandbox().read_file("/tmp/mon.jsonl")
                 (odir / f"{safe}.mon.jsonl").write_text(full or "")
