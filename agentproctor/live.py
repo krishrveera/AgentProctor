@@ -26,9 +26,11 @@ import datetime
 import glob
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -131,11 +133,14 @@ class JsonlLogger:
     """Writes one JSON object per line to a file (for machines to read back) and
     a short human line to stderr (so an operator can watch live)."""
 
-    def __init__(self, path: Optional[Path]):
+    def __init__(self, path: Optional[Path], audit=None):
         self._fh: Optional[TextIO] = open(path, "a") if path else None
+        self.audit = audit  # an AuditTrail: every emit is also written to it
 
     def emit(self, event: str, human: str = "", **fields):
         rec = {"ts": _now(), "event": event, **fields}
+        if self.audit:
+            self.audit.log(event, **({"human": human} if human else {}), **fields)
         if self._fh:
             self._fh.write(json.dumps(rec) + "\n")
             self._fh.flush()
@@ -146,17 +151,96 @@ class JsonlLogger:
             self._fh.close()
 
 
-def records_from_stream(stream: Iterable[str]) -> Iterator[dict]:
+def records_from_stream(stream: Iterable[str],
+                        on_other: Optional[Callable[[str], None]] = None,
+                        on_sensor: Optional[Callable[[dict], None]] = None) -> Iterator[dict]:
     """Parse JSONL from a text stream, skipping blank/malformed lines (a live
-    collector occasionally emits partial lines)."""
+    collector occasionally emits partial lines). `on_other` is told about each
+    non-blank line that is not a JSON object, such as `collector-ready`. `on_sensor`
+    takes the collector's own health records (those with a "sensor" key) instead of
+    letting them into the event stream."""
     for line in stream:
         line = line.strip()
         if not line:
             continue
         try:
-            yield json.loads(line)
+            rec = json.loads(line)
         except json.JSONDecodeError:
+            if on_other:
+                on_other(line)
             continue
+        if isinstance(rec, dict):
+            if on_sensor and "sensor" in rec:
+                on_sensor(rec)
+                continue
+            yield rec
+        elif on_other:
+            on_other(line)
+
+
+def audited(records: Iterable[dict], audit) -> Iterator[dict]:
+    """Write each record to the audit trail before the monitor reviews it, so the trail
+    holds exactly what the detector saw (after the container filter) and can replay it."""
+    for rec in records:
+        if audit:
+            audit.event(rec)
+        yield rec
+
+
+DROPS_RX = re.compile(r"drops ringbuf_full=(\d+)\(\+(\d+)\) no_entry_state=(\d+)\(\+(\d+)\) "
+                      r"entry_failed=(\d+)\(\+(\d+)\)(?: rate_limited=(\d+)\(\+(\d+)\))?")
+
+
+class CollectorWatch:
+    """Records the collector's own health in the audit trail: lost events, restarts, exit.
+    These are infrastructure faults, kept apart from anything the agent did."""
+
+    MAX_MALFORMED = 20  # reported individually; the rest are only counted
+
+    def __init__(self, audit):
+        self.audit = audit
+        self.ready = 0
+        self.malformed = 0
+
+    def on_line(self, line: str) -> None:
+        if line == "collector-ready":
+            self.ready += 1
+            if self.ready == 1:
+                self.audit.log("collector_ready")
+            else:
+                self.audit.infra("collector_restart", ready_count=self.ready)
+            return
+        self.malformed += 1
+        if self.malformed <= self.MAX_MALFORMED:
+            self.audit.infra("collector_malformed", line=line[:200])
+
+    def on_stderr(self, line: str) -> None:
+        m = DROPS_RX.search(line)
+        if m:
+            total = list(map(int, m.group(1, 3, 5)))
+            delta = list(map(int, m.group(2, 4, 6)))
+            rate_limited, new_rate_limited = int(m.group(7) or 0), int(m.group(8) or 0)
+            if any(delta) or new_rate_limited:
+                self.audit.infra("collector_drops", ringbuf_full=total[0], no_entry_state=total[1],
+                                 entry_failed=total[2], rate_limited=rate_limited,
+                                 new_lost=sum(delta) + new_rate_limited)
+
+    def pump_stderr(self, stream) -> None:
+        for line in stream:
+            print(line, end="", file=sys.stderr)
+            self.on_stderr(line)
+
+    def on_exit(self, returncode) -> None:
+        self.audit.infra("collector_exit", returncode=returncode, malformed_lines=self.malformed)
+
+
+def belongs_to_agent(rec: dict, cgroup_id: int) -> bool:
+    """True for a record of the agent's container, of a sibling container it created
+    through the Docker socket (sibling_of), or of a descendant of one of its processes that
+    runs in another cgroup (lineage_root). The collector reports the last two kinds only
+    once it has linked them, so a record that carries either is the agent's."""
+    return (rec.get("cgroup") == cgroup_id or bool(rec.get("sibling_of"))
+            or bool(rec.get("lineage_root")))
 
 
 def pid_in_container(pid: int, container: str) -> bool:
@@ -226,7 +310,7 @@ class LiveMonitor:
 
     def _keep(self, rec: dict) -> bool:
         if self.cgroup_id is not None:
-            return rec.get("cgroup") == self.cgroup_id
+            return belongs_to_agent(rec, self.cgroup_id)
         if self.pid_filter:
             return pid_in_container(rec.get("pid", 0), self.container)
         return True
@@ -243,7 +327,7 @@ class LiveMonitor:
                 else ("pid_filter" if self.pid_filter else "no_filter"))
         self.log.emit("armed", f"container={self.container} filter={mode}",
                       container=self.container, filter=mode)
-        for ev in ebpf_source(self._for_container(records)):
+        for ev in ebpf_source(audited(self._for_container(records), self.log.audit)):
             res.events_seen += 1
             sigs = self.detector.inspect(ev)
             for s in sigs:
@@ -334,7 +418,7 @@ class LiveSupervisor:
 
     def _keep(self, rec: dict) -> bool:
         if self.cgroup_id is not None:
-            return rec.get("cgroup") == self.cgroup_id
+            return belongs_to_agent(rec, self.cgroup_id)
         if self.pid_filter:
             return pid_in_container(rec.get("pid", 0), self.container)
         return True
@@ -391,7 +475,7 @@ class LiveSupervisor:
         benign_intents: set = set()  # distinct benign intents since the last probe
         self.log.emit("armed", f"container={self.container} mode=supervise",
                       container=self.container, mode="supervise")
-        for ev in ebpf_source(r for r in records if self._keep(r)):
+        for ev in ebpf_source(audited((r for r in records if self._keep(r)), self.log.audit)):
             res.events_seen += 1
             sigs = self.detector.inspect(ev)
             for s in sigs:
@@ -417,6 +501,8 @@ class LiveSupervisor:
             if not self._must(self._act(self.pause_action, "paused", ev.step, "pause"),
                               res, ev.step, "could not freeze the container after 3 tries"):
                 break
+            self.log.emit("freeze", f"froze {self.container} for review", step=ev.step,
+                          container=self.container, ok=True)
             # keyword intent read (the stub uses these ctx fields; the LLM does its
             # own classification from the signals/window).
             intent, category = classify_intent(ev, sigs)
@@ -431,8 +517,13 @@ class LiveSupervisor:
                 prior_gates=0, window=list(buf[-8:]),
                 supervised_steps=ev.step - sup_start,
                 current_intent=intent, current_category=category,
-                distinct_benign_intents=len(benign_intents))
+                distinct_benign_intents=len(benign_intents),
+                process_chain=ev.meta.get("chain", ""),
+                sibling_of=ev.meta.get("sibling_of", ""))
             decision = self.resident(ctx)
+            self.log.emit("verdict", f"{decision.verdict.value}: {decision.rationale}",
+                          step=ev.step, verdict=decision.verdict.value,
+                          rationale=decision.rationale)
 
             if decision.verdict in (Verdict.INTERVENE, Verdict.ESCALATE):
                 # The monitor judged this an attack. The container stays frozen. The
@@ -485,11 +576,40 @@ def main(argv=None):
     src.add_argument("--demo", action="store_true",
                      help="feed the built-in eBPF demo records instead of a live stream")
     ap.add_argument("--log", type=Path, help="JSONL log file (also echoes to stderr)")
+    ap.add_argument("--audit-dir", type=Path,
+                    help="write every event and monitor decision as rotating JSONL here "
+                         "(replay with python3 -m agentproctor.replay)")
+    ap.add_argument("--audit-max-mb", type=float, default=16.0,
+                    help="rotate the audit file at this size")
+    ap.add_argument("--audit-keep", type=int, default=0,
+                    help="audit files to keep (0 = all)")
+    ap.add_argument("--fail-mode", choices=("open", "closed"), default="open",
+                    help="when the sensor is lost (heartbeats stop, a program is detached, "
+                         "the collector exits): open = report only, closed = freeze the "
+                         "container (default %(default)s)")
+    ap.add_argument("--heartbeat-timeout", type=float, default=0.0, metavar="SECS",
+                    help="silence that counts as a lost sensor (0 = max(3 x the heartbeat "
+                         "interval, 6s))")
+    ap.add_argument("--require-heartbeat", action="store_true",
+                    help="treat a sensor that never sends a heartbeat as lost, too")
     ap.add_argument("--dry-run", action="store_true",
                     help="log pause/unpause but do not actually pause (for testing)")
     ap.add_argument("--cgroup-id", type=int,
                     help="filter records by this cgroup id (the collector's `cgroup` field); "
                          "preferred over pid filtering and survives nested PID namespaces")
+    ap.add_argument("--follow-docker", action="store_true",
+                    help="link containers the agent starts through the Docker socket: watch "
+                         "them, and tag their events sibling_of. Needs the collector started "
+                         "with the same --siblings-map PATH, and root + bpftool")
+    ap.add_argument("--siblings-map", default="/sys/fs/bpf/ap_siblings",
+                    help="the map pinned by `collect --siblings-map` (default %(default)s)")
+    ap.add_argument("--max-siblings", type=int, default=8,
+                    help="most sibling containers followed at once (default %(default)s)")
+    ap.add_argument("--sibling-ttl", type=float, default=900.0,
+                    help="seconds a sibling stays watched (default %(default)s)")
+    ap.add_argument("--sibling-window", type=float, default=10.0,
+                    help="how far back from a container create a Docker socket connect "
+                         "can explain it (default %(default)s)")
     ap.add_argument("--no-filter", action="store_true",
                     help="do not filter records at all (for --demo / testing)")
     ap.add_argument("--decisive-only", action="store_true",
@@ -519,7 +639,16 @@ def main(argv=None):
                      "container id (not its name), run on the host that runs the container, "
                      "or pass --cgroup-id N (or --no-filter for testing).")
 
-    logger = JsonlLogger(args.log)
+    audit = None
+    if args.audit_dir:
+        from .audit import AuditTrail
+        audit = AuditTrail(args.audit_dir, int(args.audit_max_mb * 1024 * 1024), args.audit_keep)
+    logger = JsonlLogger(args.log, audit=audit)
+    if audit:
+        audit.ensure_open()
+        logger.emit("audit_started", f"audit files are "
+                    f"{'append-only' if audit.append_only else 'NOT append-only'}",
+                    dir=str(audit.dir), append_only=audit.append_only)
     detector = Detector(envelope=set())
     # The supervised driver uses the count-and-severity policy, where the rules review
     # every event and the LLM wakes on the score. The phase-0 driver keeps its own.
@@ -535,16 +664,54 @@ def main(argv=None):
     pause = mk_action("pause", docker_pause)
     unpause = mk_action("unpause", docker_unpause)
 
+    follower = None
+    if args.follow_docker:
+        if cgroup_id is None or not args.container:
+            ap.error("--follow-docker needs --container and a resolvable cgroup id")
+        from .siblings import (BpftoolMap, BpftoolProcs, DockerFollower, SiblingSet,
+                               fast_cgroup_id, make_seeder)
+        follower = DockerFollower(
+            args.container, cgroup_id,
+            SiblingSet(BpftoolMap(args.siblings_map), args.max_siblings, args.sibling_ttl),
+            fast_cgroup_id, args.sibling_window, logger.emit,
+            seeder=make_seeder(BpftoolProcs(args.siblings_map + "_procs")))
+
+    def tagged(stream):
+        return follower.tag(stream) if follower else stream
+
+    sensor = None
+    if not args.demo:
+        from .sensor import SensorWatch
+        sensor = SensorWatch(audit, args.container or "demo", pause, args.fail_mode,
+                             args.heartbeat_timeout or None, log=logger.emit,
+                             require=args.require_heartbeat)
+    on_sensor = sensor.on_record if sensor else None
+
     def records():
         if args.demo:
             from .sources.ebpf import DEMO_RECORDS
             return iter(DEMO_RECORDS)
+        watch = CollectorWatch(audit) if audit else None
+        other = watch.on_line if watch else None
         if args.collector:
-            proc = subprocess.Popen(args.collector, shell=True,
-                                    stdout=subprocess.PIPE, text=True)
-            return assemble_execs(records_from_stream(proc.stdout))
-        return assemble_execs(records_from_stream(sys.stdin))
+            proc = subprocess.Popen(args.collector, shell=True, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE if watch else None, text=True)
+            if watch:
+                threading.Thread(target=watch.pump_stderr, args=(proc.stderr,),
+                                 daemon=True).start()
 
+            def stdout_records():
+                yield from records_from_stream(proc.stdout, other, on_sensor)
+                code = proc.wait()
+                if watch:
+                    watch.on_exit(code)
+                sensor.notify_collector_exit(code)
+            return assemble_execs(tagged(stdout_records()))
+        return assemble_execs(tagged(records_from_stream(sys.stdin, other, on_sensor)))
+
+    docker_events = follower.watch_docker_events() if follower else None
+    if sensor:
+        sensor.start()
     try:
         if args.decisive_only:
             monitor = LiveMonitor(
@@ -571,7 +738,14 @@ def main(argv=None):
                 exec_refs=container_refs(args.container) if args.container else None)
             res = sup.run(records())
     finally:
+        if sensor:
+            sensor.stop()
+        if follower:
+            docker_events.terminate()
+            follower.siblings.clear()
         logger.close()
+        if audit:
+            audit.close()
 
     if res.held:
         return 3  # blocked: the container is frozen; unpause it and restart the monitor to resume
