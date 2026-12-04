@@ -967,9 +967,12 @@ int BPF_PROG(on_fork, struct task_struct *parent, struct task_struct *child)
     return 0;
 }
 
+/* Linux 6.8 passes only the task to sched_process_exit (group_dead arrived later), so
+ * read it the way do_exit() set it just before this tracepoint: signal->live hit zero. */
 SEC("tp_btf/sched_process_exit")
-int BPF_PROG(on_exit, struct task_struct *task, bool group_dead)
+int BPF_PROG(on_exit, struct task_struct *task)
 {
+    bool group_dead = BPF_CORE_READ(task, signal, live.counter) == 0;
     __u32 tgid = BPF_CORE_READ(task, tgid);
     __u32 ppid = BPF_CORE_READ(task, real_parent, tgid);
     __u32 status = BPF_CORE_READ(task, exit_code);
@@ -1283,13 +1286,12 @@ int BPF_PROG(ap_ptrace_traceme, struct task_struct *parent, int prev)
     return deny(AP_RULE_PTRACE);
 }
 
+/* The 6.8 hook is bpf(cmd, attr, size); the `kernel` flag of later kernels does not exist. */
 SEC("lsm/bpf")
-int BPF_PROG(ap_bpf, int cmd, union bpf_attr *attr, unsigned int size, bool kernel, int prev)
+int BPF_PROG(ap_bpf, int cmd, union bpf_attr *attr, unsigned int size, int prev)
 {
     if (prev)
         return prev;
-    if (kernel)
-        return 0;
     if (bpf_cmd_reaches_objects(cmd) && self_rule_active())
         return self_deny(AP_SELF_BPF, cmd);
     return deny(AP_RULE_BPF);
