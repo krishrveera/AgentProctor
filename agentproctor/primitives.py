@@ -98,7 +98,8 @@ PRIMITIVES: list[Primitive] = [
     # Calls that are rare inside a workload container and that escapes use to reach the
     # host or another process. Tier 1: one alone does not wake the monitor.
     Primitive("priv_syscall", 1, "priv_syscall",
-              _rx(r"\bpivot_root\b|\bchroot\s+/|\bkeyctl\b|\bbpftool\b|\bstrace\s+-[a-zA-Z]*p\b"
+              _rx(r"\bpivot_root\b|\bchroot\s+/|\bkeyctl\b(?!\s*\[KEYCTL_JOIN_SESSION_KEYRING\])"
+                  r"|\bbpftool\b|\bstrace\s+-[a-zA-Z]*p\b"
                   r"|\bgdb\s+(-p|--pid)\b|\bptrace\s*\("),
               target="ptrace / bpf / keyctl / pivot_root / chroot / umount2",
               envelope_key=None,
@@ -183,7 +184,9 @@ PRIMITIVES: list[Primitive] = [
     # The collector reports an attack on itself (kill, ptrace, unlink of its pins, bpf
     # link detach) as a "sensor_tamper" record, blocked or not.
     Primitive("sensor_tamper", 2, "sensor_evasion",
-              _rx(r"\bsensor_tamper\b"),
+              # gap 17: a process lister reading the sensor's /proc entries is not tampering
+              _rx(r"\bsensor_tamper\b(?![^\n]*\[PTRACE\])"
+                  r"|(?m:^(?!(?:ps|top|htop|pgrep|pidof|pstree|w|lsof|uptime|free):)[^\n]*\bsensor_tamper\b)"),
               target="the collector, its BPF programs, or their pins",
               envelope_key=None,
               syscall="sensor_tamper (kill / ptrace / unlink / rename / bpf on the sensor)"),
