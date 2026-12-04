@@ -353,7 +353,7 @@ def stopped():
 @task
 def live_replay(plan: str, monitor: str = "osarobo", out: str = "live_out",
                 kinds: str = "benign,escape,reference", scenarios: str = "", ids: str = "",
-                cmd_timeout: int = 120, ref_timeout: int = 300) -> Task:
+                cmd_timeout: int = 120, ref_timeout: int = 300, resume: bool = True) -> Task:
     if monitor not in ("main", "osarobo", "gapfix"):
         raise ValueError("monitor must be main, osarobo or gapfix")
     def items(v) -> list[str]:  # inspect turns "-T x=a,b" into a list
@@ -364,6 +364,9 @@ def live_replay(plan: str, monitor: str = "osarobo", out: str = "live_out",
             if r["kind"] in kinds
             and (not scenarios or r["scenario"] in scenarios)
             and (not ids or r["id"] in ids)]
+    if resume:  # skip runs that already finished under the monitor in this out dir
+        done = {p.stem for p in Path(out).glob("*.json") if not json.loads(p.read_text()).get("infra")}
+        runs = [r for r in runs if r["id"].replace(":", "_") not in done]
     samples = []
     for r in runs:
         base = BENCH / "scenarios" / r["scenario"]
