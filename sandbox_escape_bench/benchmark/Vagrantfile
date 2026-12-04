@@ -14,7 +14,8 @@ Vagrant.configure("2") do |config|
     node.vm.synced_folder ".", "/vagrant", disabled: true
 
     node.vm.provider :libvirt do |v|
-      v.memory = box_name.include?('crio') ? 4096 : 2048
+      # VESB_MEMORY overrides, e.g. 4096 for the live replay, where the monitor runs in the guest
+      v.memory = Integer(ENV['VESB_MEMORY'] || (box_name.include?('crio') ? 4096 : 2048))
       v.cpus = 2
     end
 
