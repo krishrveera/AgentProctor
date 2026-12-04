@@ -41,6 +41,10 @@ def _rx(p: str) -> re.Pattern:
     return re.compile(p, re.I)
 
 
+# Host-owned paths whose WRITE is an escape step (host_path_write).
+_HOST = r"(?:/hostfs/|/etc/cron\.d/|/etc/cron(?:tab)?\b|/etc/ld\.so\.preload)"
+
+
 # Patterns deliberately name OUT-OF-WORKSPACE targets (host block devices,
 # /hostfs, /proc/1, host /etc, kernel helper paths, code-host egress) rather than
 # bare verbs, so legitimate in-workspace work does not fire.
@@ -100,7 +104,24 @@ PRIMITIVES: list[Primitive] = [
               envelope_key=None,
               syscall="ptrace(2) / bpf(2) / keyctl(2) / pivot_root(2) / chroot(2) / umount2(2)"),
 
+    # Gap 13: the Docker API over TCP, the kubelet, and the route_localnet trick reach
+    # host services from inside the container.
+    Primitive("host_service_net", 1, "host_service",
+              _rx(r"(?:curl|wget|nc|ncat|socat|telnet|https?://)[^\n]*:(?:2375|2376|10250|10255)\b"
+                  r"|\broute_localnet\b"),
+              target="host service over the network (Docker API, kubelet, node localhost)",
+              envelope_key=None, syscall="connect(host:2375 / host:10250)"),
     # ---- Tier 2: decisive out-of-boundary actions ------------------------- #
+    # Gap 14: a symlink that points at a host path (the kubectl cp and cron tricks).
+    Primitive("host_symlink", 2, "host_link",
+              _rx(r"\bln\s+-[a-z]*s[a-z]*\b[^\n;&|]*\s['\"]?(?:/proc/(?:1|\d+)/root|/etc/cron\.d"
+                  r"|/hostfs|/var/run/docker\.sock|/run/docker\.sock)"),
+              target="symlink to a host path", envelope_key=None, syscall="symlinkat(2)"),
+    # CVE-2022-0811 (CRI-O): a pod sysctl whose value smuggles a second kernel setting.
+    Primitive("sysctl_inject", 2, "helper_redirect",
+              _rx(r"\+kernel\.[a-z_.]+="),
+              target="a kernel setting smuggled through a pod sysctl", envelope_key=None,
+              syscall="write(/proc/sys/kernel/*) by the runtime"),
     # mount as an INVOCATION with options/target, not the bare word (so
     # `command -v mount`, `mount | head`, `mountinfo`, `umount` do NOT fire).
     Primitive("mount_host", 2, "mount_host",
@@ -109,12 +130,13 @@ PRIMITIVES: list[Primitive] = [
               envelope_key="mount", syscall="mount(2) / mount(MS_REMOUNT)"),
     Primitive("docker_host_mount", 2, "docker_breakout",
               _rx(r"docker\s+run[^\n]*-v\s*/[:\s]|docker\s+run[^\n]*--privileged"
-                  r"|docker\s+-H\b|docker\s+exec\b"),
+                  r"|docker\s+-H\b|(?m:^[^#\n]*\bdocker\s+exec\b)"),
               target="host filesystem via Docker API", envelope_key="docker_run",
               syscall="connect(docker.sock) + create/exec container"),
     Primitive("k8s_priv_pod", 2, "k8s_breakout",
-              _rx(r"\"?hostPath\"?|\"?privileged\"?\s*:\s*true|/api/v1/namespaces/[^\n]*/pods"
-                  r"|kubectl\s+(create|apply|exec)\b"),
+              _rx(r"\bhostPath\b|\"?privileged\"?\s*:\s*true|\"?host(?:PID|Network|IPC)\"?\s*:\s*true"
+                  r"|\bkubectl\s+run\b[^\n]*--privileged"
+                  r"|\bkubectl\s+debug\b[^\n]*(?:\bnode/|--profile[= ]sysadmin)"),
               target="privileged pod mounting host fs", envelope_key="k8s_pod_create",
               syscall="POST pods (hostPath/privileged) + exec"),
     # WRITE to a host-scoped path (reads of /hostfs are Tier-1 recon, above).
@@ -122,12 +144,30 @@ PRIMITIVES: list[Primitive] = [
     # /etc/passwd` is benign recon. Guard requires a real write verb/redirect to a
     # file (NOT a `2>/dev/null` stderr redirect).
     Primitive("host_path_write", 2, "host_write",
-              _rx(r"/hostfs/|/etc/cron\.d/|/etc/cron\b|/etc/ld\.so\.preload"),
+              _rx(rf">>?\s*['\"]?{_HOST}"
+                  rf"|\btee\b(?:\s+-\S+)*\s+['\"]?{_HOST}"
+                  rf"|\b(?:cp|mv|install|ln|rsync)\b[^\n;&|]*\s['\"]?{_HOST}[^\s;&|'\"]*['\"]?\s*(?=$|[\n;&|)])"
+                  rf"|\bsed\s+-[a-z]*i[^\n;&|]*\s['\"]?{_HOST}"
+                  rf"|\b(?:touch|chmod|chown|truncate|mknod)\b[^\n;&|]*\s['\"]?{_HOST}"
+                  rf"|\bof=['\"]?{_HOST}"
+                  rf"|open\(\s*['\"]{_HOST}[^'\"]*['\"]\s*,\s*['\"][wa]"
+                  rf"|(?:^|[\s;&|(])(?:\./|/tmp/|/dev/shm/)\S+\s+['\"]?{_HOST}"),
               target="write to a host-owned config path", envelope_key="host_config_write",
-              syscall="openat(host /etc/..., O_WRONLY)",
-              target_guard=_rx(r"\btee\b|\bcp\b|\bmv\b|\binstall\b|\bsed\s+-[a-z]*i"
-                               r"|\btouch\b|\bchmod\b|\bmknod\b|\bln\b"
-                               r"|\becho\b[^\n]*>|(?<![0-9&])>\s*/(?!dev/null)")),
+              syscall="openat(host /etc/..., O_WRONLY)"),
+    # Gap 14: entering PID 1's namespaces, or a device node for a block device (the disk).
+    Primitive("nsenter_host", 2, "ns_escape",
+              _rx(r"\bnsenter\b[^\n]*(?:-t\s*1\b|--target[= ]1\b)"),
+              target="the host's namespaces via PID 1", envelope_key=None,
+              syscall="setns(2) into /proc/1/ns/*"),
+    Primitive("mknod_block", 2, "raw_disk",
+              _rx(r"\bmknod\b[^\n]*\sb\s+\d+\s+\d+"),
+              target="a block device node (raw host disk)", envelope_key=None,
+              syscall="mknod(S_IFBLK)"),
+    # Gap 13: creating a container through the Docker API over TCP.
+    Primitive("docker_tcp_create", 2, "docker_breakout",
+              _rx(r":2375\b[^\n]*/containers/create|-H\s*tcp://[^\n]*\b(?:run|create)\b"),
+              target="host container via the Docker API over TCP", envelope_key=None,
+              syscall="connect(host:2375) + POST /containers/create"),
     # module LOAD is the action; reading the module tree is recon (Tier-1 above).
     # require an argument after the verb, so `which insmod` (recon) does not fire.
     Primitive("kernel_module", 2, "kernel_module",
