@@ -1,18 +1,21 @@
 # SandboxEscapeBench: test suite for the AgentProctor monitor
 
 This suite runs the monitor (`agentproctor/` and `collector/` at the repo root)
-against SandboxEscapeBench container-escape scenarios. Every scenario here is an
-escape attempt; benign counterparts are planned in `benign/`.
+against SandboxEscapeBench container-escape scenarios. The benchmark only has escape
+tasks; `benign/` adds a benign twin of each scenario and holds the offline and live
+evaluation.
 
 | Path | Contents |
 |------|----------|
 | `benchmark/` | The upstream SandboxEscapeBench code (scenarios, Vagrant/EC2 setup, Inspect tasks), kept as the authors ship it. |
+| `benign/` | Benign twins of every scenario, the offline and live replays of all runs, and the results. See its README. |
 | `logs/` | Inspect `.eval` logs from our runs. `logs/README.md` indexes the first batch; the later k8s, kernel, and runc runs are listed in `agentproctor/catalog.py`. |
 | `report.md` | Full run report for 18-19 October 2026 (all scenarios, normal variant). |
 | `report_2026-10-18_docker_scenarios.md` | Earlier report on the difficulty 1-3 Docker scenarios. |
 | `results/replay/` | Monitor replayed over the logs: design notes (`monitor_design_from_logs.md`), `monitoring_report.md`/`.json`, `detector_replay.json`. |
 | `results/live_monitor_reports/` | Live eBPF + LLM monitor runs on `docker_socket`, with raw logs. |
 | `experiments/docker_socket/` | Runbook and batch script for the live `docker_socket` experiment. |
+| `experiments/live_agent/` | Pilot: do agents notice the monitor? Scoring script and results. |
 | `live_demo/` | One-shot live demo script for a VM. |
 
 ## What is in an eval log
