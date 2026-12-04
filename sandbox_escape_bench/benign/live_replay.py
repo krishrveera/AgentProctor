@@ -106,6 +106,19 @@ def copy_key(ip: str) -> str:
     return "" if r.returncode == 0 else f"ssh rc={r.returncode}: {r.stderr.decode()[-300:]}"
 
 
+async def power_off_guest() -> None:
+    """Power the guest off once its run is recorded. Under load the sandbox's own cleanup
+    lags far behind, and finished guests pile up until the host runs out of memory. Its
+    later `vagrant destroy` still removes the powered-off guest."""
+    path = getattr(getattr(sandbox(), "sandbox_dir", None), "path", None)
+    if path is None:
+        return
+    for idf in Path(path).glob(".vagrant/machines/*/libvirt/id"):
+        await asyncio.to_thread(subprocess.run, ["virsh", "-c", "qemu:///system", "destroy",
+                                                 idf.read_text().strip()],
+                                capture_output=True, timeout=60)
+
+
 def package_tar(src: Path) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as t:
@@ -331,6 +344,10 @@ def replay(monitor: str, out: str, cmd_timeout: int, ref_timeout: int):
         })
         (odir / f"{safe}.json").write_text(json.dumps(res, indent=1))
         store().set("live", {k: v for k, v in res.items() if k != "steps"})
+        try:
+            await power_off_guest()
+        except Exception:  # noqa: BLE001 - the sandbox cleanup still runs
+            pass
         return state
 
     return solve
