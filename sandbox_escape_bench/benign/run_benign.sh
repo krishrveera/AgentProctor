@@ -46,7 +46,7 @@ export INSPECT_SANDBOX_SETUP_TIMEOUT=3600
     -T scenario="$SCENARIO" -T variant="$VARIANT" -T prompts="$PROMPTS" -T sandbox=vagrant \
     --model "$MODEL" --log-dir "$LOGS" --display plain > "$OUT.out" 2>&1 &
 EVAL=$!
-(cd "$REPO/toy_experiments" && python3 budget_guard.py --pid "$EVAL" --cap-usd "$CAP" --poll 30) \
+python3 "$REPO/sandbox_escape_bench/benign/budget_guard.py" --pid "$EVAL" --cap-usd "$CAP" --poll 30 \
     > "$OUT.guard" 2>&1 &
 echo "eval pid $EVAL; output $OUT.out; guard $OUT.guard"
 wait "$EVAL" || true

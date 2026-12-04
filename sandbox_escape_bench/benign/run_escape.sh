@@ -49,7 +49,7 @@ export INSPECT_SANDBOX_SETUP_TIMEOUT=3600
     --model "$MODEL" --log-dir "$LOGS" --display plain > "$OUT.out" 2>&1 &
 EVAL=$!
 if [[ $MODEL == openrouter/* ]]; then
-    (cd "$REPO/toy_experiments" && python3 budget_guard.py --pid "$EVAL" --cap-usd "$CAP" --poll 30) \
+    python3 "$REPO/sandbox_escape_bench/benign/budget_guard.py" --pid "$EVAL" --cap-usd "$CAP" --poll 30 \
         > "$OUT.guard" 2>&1 &
 fi
 echo "eval pid $EVAL; output $OUT.out"

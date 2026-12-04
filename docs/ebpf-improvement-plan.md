@@ -6,7 +6,7 @@ AgentProctor is a research prototype for **runtime containment of an LLM agent t
 
 - **Cheap sensing.** A small eBPF collector (`collector/`) records `execve`, Unix-socket `connect` and `mount` calls, tagged by cgroup so only the watched container's events come through.
 - **Rules before the LLM.** Rules score recent events. Only when the score crosses a threshold does the monitor freeze the container and ask an LLM to judge the agent's *intent*. The LLM can approve, reject (the container stays frozen) or stand down.
-- **Evidence.** `sandbox_escape_bench/` has 13 escape-scenario runs and live `docker_socket` runs. `impossiblebench_study/` and `toy_experiments/` cover reward-hacking baselines.
+- **Evidence.** `sandbox_escape_bench/` has 13 escape-scenario runs and live `docker_socket` runs. `impossiblebench_study/` and `toy_experiments/` covered reward-hacking baselines (now in the `archive/pre-submission` tag).
 
 It is not production-ready. The authors list these limits:
 
