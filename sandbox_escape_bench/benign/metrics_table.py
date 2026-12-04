@@ -15,6 +15,7 @@ rows = [("offline-main/all18", "Transcript", "As built", "18"),
         ("offline-gapfix/live14", "Transcript", "+ gap fixes", "14"),
         ("live-main/live14", "Kernel (live)", "As built", "14"),
         ("live-osarobo/live14", "Kernel (live)", "+ sensor extension", "14"),
+        ("live-extfixes/live14", "Kernel (live)", "+ extension + transcript fixes", "14"),
         ("live-allfixes/live14", "Kernel (live)", "+ extension + all fixes", "14")]
 f = lambda v: "--" if v is None else f"{v:.2f}"
 print(r"""\begin{table*}[t]
