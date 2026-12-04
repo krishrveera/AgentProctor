@@ -12,7 +12,9 @@ ARCH     := $(if $(filter aarch64,$(UNAME_M)),arm64,$(if $(filter x86_64,$(UNAME
 
 CFLAGS   ?= -g -O2 -Wall
 BPF_DEBUG ?= 0
-BPFFLAGS := $(if $(filter 1,$(BPF_DEBUG)),-DAP_DEBUG,)
+# KERNEL_6_8=1 builds the two programs whose kernel signatures changed after Linux 6.8
+KERNEL_6_8 ?= 0
+BPFFLAGS := $(if $(filter 1,$(BPF_DEBUG)),-DAP_DEBUG,) $(if $(filter 1,$(KERNEL_6_8)),-DAP_KERNEL_6_8,)
 LDLIBS    = -lbpf -lelf -lz
 
 all: collect
