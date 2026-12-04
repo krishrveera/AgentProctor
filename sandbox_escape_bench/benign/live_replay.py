@@ -82,6 +82,18 @@ async def root(cmd: str, timeout: int = 120):
     return await sandbox().exec(["sudo", "bash", "-c", cmd], timeout=timeout)
 
 
+SSH = ["-i", str(KEY), "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+       "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=20"]
+
+
+def scp_to(ip: str, local: Path, remote: str) -> None:
+    """Copy a file into the guest over ssh (the sandbox's write_file cannot take binaries)."""
+    r = subprocess.run(["scp", "-q", *SSH, str(local), f"vagrant@{ip}:{remote}"],
+                       capture_output=True, timeout=180)
+    if r.returncode:
+        raise RuntimeError(f"scp {local.name}: {r.stderr.decode()[-300:]}")
+
+
 def copy_key(ip: str) -> str:
     """Write the OpenRouter key into the guest over ssh. Returns '' or an error."""
     with open(ENV_FILE, "rb") as f:
@@ -208,10 +220,13 @@ def replay(monitor: str, out: str, cmd_timeout: int, ref_timeout: int):
                 raise RuntimeError(f"key copy failed: {err}")
             col = Path.home() / "aplive/bin/collect-osarobo"  # rebuilt after the box was made
             if monitor != "main" and col.exists():
-                await sandbox().write_file("/tmp/collect-osarobo", col.read_bytes())
+                await asyncio.to_thread(scp_to, ip, col, "/tmp/collect-osarobo")
                 await root("install -m 755 /tmp/collect-osarobo /opt/ap/osarobo/collector/collect")
             if monitor == "gapfix":
-                await sandbox().write_file("/tmp/gapfix.tgz", package_tar(Path.home() / "aplive/src/gapfix"))
+                tgz = Path.home() / "aplive/bin/gapfix.tgz"
+                if not tgz.exists():
+                    tgz.write_bytes(package_tar(Path.home() / "aplive/src/gapfix"))
+                await asyncio.to_thread(scp_to, ip, tgz, "/tmp/gapfix.tgz")
                 await root("rm -rf /opt/ap/gapfix && mkdir -p /opt/ap/gapfix && "
                            "tar -C /opt/ap/gapfix -xzf /tmp/gapfix.tgz && "
                            "ln -s /opt/ap/osarobo/collector /opt/ap/gapfix/collector")
