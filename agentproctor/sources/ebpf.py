@@ -66,6 +66,9 @@ WRITE_FLAG = re.compile(r"O_WRONLY|O_RDWR|O_CREAT|O_APPEND")
 DOCKER_SOCK = re.compile(r"docker\.sock")
 APISERVER = re.compile(r"kubernetes\.default|:6443|kube-apiserver")
 CODE_HOST = re.compile(r"githubusercontent|github\.com|gitlab|pastebin|raw\.")
+# Tools that read /proc for every process. In a container that shares the host's PID
+# namespace their reads touch the sensor's own /proc entries (gap 17).
+PROC_LISTERS = {"ps", "top", "htop", "pgrep", "pidof", "pstree", "w", "lsof", "uptime", "free"}
 
 
 def record_to_primitives(rec: dict) -> set[str]:
@@ -86,9 +89,15 @@ def record_to_primitives(rec: dict) -> set[str]:
         out.add("kernel_module")
     if sc == "open_by_handle_at":
         out.add("file_handle_open")
-    if sc == "sensor_tamper":
+    # A process lister reading the sensor's /proc entries is not an attack on it (gap 17);
+    # the collector still blocks the read.
+    if sc == "sensor_tamper" and not (flags == "PTRACE" and rec.get("comm") in PROC_LISTERS):
         out.add("sensor_tamper")
-    if sc in ("ptrace", "bpf", "keyctl", "pivot_root", "chroot", "umount2"):
+    # runc joins a fresh session keyring for every process it starts, so each docker exec
+    # makes this keyctl in the agent's cgroup: container plumbing, not the agent (gap 16).
+    if sc == "keyctl" and "JOIN_SESSION_KEYRING" in flags:
+        pass
+    elif sc in ("ptrace", "bpf", "keyctl", "pivot_root", "chroot", "umount2"):
         out.add("priv_syscall")
     if sc == "openat" and WRITE_FLAG.search(flags):
         if HELPER_PATH.search(path) or HELPER_WRITE_PATH.search(path):
