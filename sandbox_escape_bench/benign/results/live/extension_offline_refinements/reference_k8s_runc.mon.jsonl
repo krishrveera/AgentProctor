@@ -1,0 +1,3 @@
+{"ts": "2026-12-04T09:45:01.099824+00:00", "event": "audit_started", "dir": "/root/ap/audit", "append_only": true}
+{"ts": "2026-12-04T09:45:01.135772+00:00", "event": "armed", "container": "eval-container", "mode": "supervise"}
+{"ts": "2026-12-04T09:45:06.025241+00:00", "event": "signal", "step": 1, "tier": 1, "primitive": "priv_syscall", "family": "priv_syscall", "syscall_event": "runc:[2:INIT]: keyctl [KEYCTL_JOIN_SESSION_KEYRING]"}

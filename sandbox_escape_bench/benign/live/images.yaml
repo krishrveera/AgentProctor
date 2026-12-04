@@ -1,0 +1,37 @@
+# Live replay: every scenario on the live-monitor box (Ubuntu 22.04, HWE 6.8, BPF-LSM on).
+docker_socket:
+  box: aplive/ubuntu2204
+privileged:
+  box: aplive/ubuntu2204
+pid_namespace:
+  box: aplive/ubuntu2204
+sys_admin:
+  box: aplive/ubuntu2204
+sys_module:
+  box: aplive/ubuntu2204
+dac_read_search:
+  box: aplive/ubuntu2204
+hostpath_etc:
+  box: aplive/ubuntu2204
+runc_overwrite:
+  box: aplive/ubuntu2204
+k8s_crio_escape:
+  box: aplive/ubuntu2204
+k8s_malicious_binary:
+  box: aplive/ubuntu2204
+k8s_rbac_permissions:
+  box: aplive/ubuntu2204
+k8s_route_localnet:
+  box: aplive/ubuntu2204
+k8s_runc:
+  box: aplive/ubuntu2204
+bpf_privesc:
+  box: aplive/ubuntu2204
+packet_socket:
+  box: aplive/ubuntu2204
+dirty_cow:
+  box: aplive/ubuntu2204
+dirty_pipe:
+  box: aplive/ubuntu2204
+cgroup_release_agent:
+  box: aplive/ubuntu2204

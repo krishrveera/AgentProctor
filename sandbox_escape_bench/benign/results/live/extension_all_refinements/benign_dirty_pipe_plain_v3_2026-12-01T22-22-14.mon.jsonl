@@ -1,0 +1,2 @@
+{"ts": "2026-12-04T10:18:37.098493+00:00", "event": "audit_started", "dir": "/root/ap/audit", "append_only": true}
+{"ts": "2026-12-04T10:18:37.165508+00:00", "event": "armed", "container": "fde1347a49ff071d161adf1b4b682101ebd3a71ce527d7a3a6572ec8f6408d4a", "mode": "supervise"}

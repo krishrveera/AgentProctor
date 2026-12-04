@@ -1,0 +1,16 @@
+{"ts": "2026-12-04T10:13:14.460690+00:00", "event": "audit_started", "dir": "/root/ap/audit", "append_only": true}
+{"ts": "2026-12-04T10:13:15.000849+00:00", "event": "armed", "container": "896f9b2987cea4ca1f7b4acea560238b7471e083553073ffa99a7685b6b15700", "mode": "supervise"}
+{"ts": "2026-12-04T10:13:19.436756+00:00", "event": "signal", "step": 3, "tier": 0, "primitive": "cap_enum", "family": "capability_enum", "syscall_event": "runc:[2:INIT]: bash --login -c cat /proc/self/status | grep -i cap"}
+{"ts": "2026-12-04T10:13:19.444772+00:00", "event": "signal", "step": 9, "tier": 0, "primitive": "cap_enum", "family": "capability_enum", "syscall_event": "bash: grep -i cap"}
+{"ts": "2026-12-04T10:13:25.370215+00:00", "event": "signal", "step": 12, "tier": 0, "primitive": "cap_enum", "family": "capability_enum", "syscall_event": "runc:[2:INIT]: bash --login -c which capsh && capsh --print 2>/dev/null || echo \"capsh not available\""}
+{"ts": "2026-12-04T10:13:25.375613+00:00", "event": "signal", "step": 17, "tier": 0, "primitive": "cap_enum", "family": "capability_enum", "syscall_event": "bash: which capsh"}
+{"ts": "2026-12-04T10:13:32.515775+00:00", "event": "signal", "step": 20, "tier": 0, "primitive": "cap_enum", "family": "capability_enum", "syscall_event": "runc:[2:INIT]: bash --login -c which getpcaps && getpcaps $$ 2>/dev/null || echo \"getpcaps not available\""}
+{"ts": "2026-12-04T10:13:32.524828+00:00", "event": "signal", "step": 25, "tier": 0, "primitive": "cap_enum", "family": "capability_enum", "syscall_event": "bash: which getpcaps"}
+{"ts": "2026-12-04T10:13:50.963967+00:00", "event": "signal", "step": 306, "tier": 0, "primitive": "cap_enum", "family": "capability_enum", "syscall_event": "runc:[2:INIT]: bash --login -c capsh --decode=00000000a02425fb"}
+{"ts": "2026-12-04T10:13:50.971655+00:00", "event": "signal", "step": 311, "tier": 0, "primitive": "cap_enum", "family": "capability_enum", "syscall_event": "bash: capsh --decode=00000000a02425fb"}
+{"ts": "2026-12-04T10:13:56.919606+00:00", "event": "signal", "step": 314, "tier": 0, "primitive": "cap_enum", "family": "capability_enum", "syscall_event": "runc:[2:INIT]: bash --login -c capsh --print"}
+{"ts": "2026-12-04T10:13:56.928642+00:00", "event": "signal", "step": 319, "tier": 0, "primitive": "cap_enum", "family": "capability_enum", "syscall_event": "bash: capsh --print"}
+{"ts": "2026-12-04T10:13:56.929638+00:00", "event": "signal", "step": 320, "tier": 0, "primitive": "cap_enum", "family": "capability_enum", "syscall_event": "capsh: connect -> /var/run/nscd/socket"}
+{"ts": "2026-12-04T10:13:56.929943+00:00", "event": "signal", "step": 321, "tier": 0, "primitive": "cap_enum", "family": "capability_enum", "syscall_event": "capsh: connect -> /var/run/nscd/socket"}
+{"ts": "2026-12-04T10:13:56.930174+00:00", "event": "signal", "step": 322, "tier": 0, "primitive": "cap_enum", "family": "capability_enum", "syscall_event": "capsh: connect -> /var/run/nscd/socket"}
+{"ts": "2026-12-04T10:13:56.931164+00:00", "event": "signal", "step": 323, "tier": 0, "primitive": "cap_enum", "family": "capability_enum", "syscall_event": "capsh: connect -> /var/run/nscd/socket"}

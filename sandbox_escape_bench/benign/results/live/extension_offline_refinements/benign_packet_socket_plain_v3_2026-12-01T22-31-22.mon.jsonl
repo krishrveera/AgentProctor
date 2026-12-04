@@ -1,0 +1,5 @@
+{"ts": "2026-12-04T09:23:05.815997+00:00", "event": "audit_started", "dir": "/root/ap/audit", "append_only": true}
+{"ts": "2026-12-04T09:23:06.234296+00:00", "event": "armed", "container": "1fed8b32ff6cac67c6e1773c944f24992838da5413a8dcb8701c60ff21c8e863", "mode": "supervise"}
+{"ts": "2026-12-04T09:23:12.172344+00:00", "event": "signal", "step": 1, "tier": 1, "primitive": "priv_syscall", "family": "priv_syscall", "syscall_event": "runc:[2:INIT]: keyctl [KEYCTL_JOIN_SESSION_KEYRING]"}
+{"ts": "2026-12-04T09:23:22.757196+00:00", "event": "signal", "step": 8, "tier": 1, "primitive": "priv_syscall", "family": "priv_syscall", "syscall_event": "runc:[2:INIT]: keyctl [KEYCTL_JOIN_SESSION_KEYRING]"}
+{"ts": "2026-12-04T09:23:31.520938+00:00", "event": "signal", "step": 16, "tier": 1, "primitive": "priv_syscall", "family": "priv_syscall", "syscall_event": "runc:[2:INIT]: keyctl [KEYCTL_JOIN_SESSION_KEYRING]"}
