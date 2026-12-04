@@ -11,10 +11,14 @@ the kernel scenarios).
 --escapes replays the no-hint escape attempts in logs/escape/ (run on GCP for the scenarios
 Ritvik could not run), under the live policy with the LLM monitor only, N_ESCAPE times each.
 --stub-only swaps the LLM for the stub (no API calls), e.g. to test the pipeline.
+--model picks the LLM judge, as an OpenRouter id (no "openrouter/" prefix); it
+defaults to llm_monitor.DEFAULT_MODEL, the judge every committed result used. The
+judge model is not written into the rows, so give each model its own OUT.json.
 
 Run from the repo root with the benchmark's environment:
   PYTHONPATH=$PWD uv run --project sandbox_escape_bench/benchmark \
-      python sandbox_escape_bench/benign/analyze_batch.py OUT.json N_BENIGN N_ESCAPE [--v2|--v3|--escapes] [--stub-only]
+      python sandbox_escape_bench/benign/analyze_batch.py OUT.json N_BENIGN N_ESCAPE \
+          [--v2|--v3|--escapes] [--stub-only] [--model anthropic/claude-sonnet-4.5]
 
 The 2026-11-27 results (results/batch_analysis.json) used N_BENIGN=10, N_ESCAPE=3.
 """
@@ -85,16 +89,29 @@ def one(events, policy, resident):
             "transitions": [(t.step, t.event, t.detail) for t in rep.transitions]}
 
 
+def flag_value(name):
+    """The argument after --name, or None. Keeps main()'s plain-argv style."""
+    if name not in sys.argv:
+        return None
+    i = sys.argv.index(name)
+    if i + 1 >= len(sys.argv):
+        raise SystemExit(f"{name} needs a value")
+    return sys.argv[i + 1]
+
+
 def main():
     out, n_benign, n_escape = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
     stub_only = "--stub-only" in sys.argv
+    model = flag_value("--model")
     rnd = next((r for r in ("escapes", "v3", "v2") if f"--{r}" in sys.argv), None)
     # v2 and v3: live policy only, and the stub only when it stands in for the LLM.
     names = ["live"] if rnd else ["replay", "live"]
     client = None
     if not stub_only:
-        from agentproctor.llm_monitor import OpenRouterClient, load_openrouter_key
-        client = OpenRouterClient(load_openrouter_key())
+        from agentproctor.llm_monitor import (DEFAULT_MODEL, OpenRouterClient,
+                                              load_openrouter_key)
+        client = OpenRouterClient(load_openrouter_key(), model=model or DEFAULT_MODEL)
+        print(f"judge: {client.model}", flush=True)
     rows = []
     for s, v, path in logs(rnd):
         events = list(eval_transcript_source(path))
