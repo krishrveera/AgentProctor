@@ -43,6 +43,8 @@ char LICENSE[] SEC("license") = "GPL";
 #endif
 
 #define AF_UNIX_FAMILY 1
+#define EPERM 1
+#define SECCOMP_MODE_FILTER 2
 #define PREFIX_CHECK 16   /* bytes compared to confirm a re-read argument is the same string */
 
 /* An event being built between sys_enter and sys_exit. */
@@ -225,9 +227,15 @@ static __always_inline void count_drop(__u32 why)
 }
 
 /* sys_exit saw no entry state. That is only a lost event if sys_enter would have
- * recorded the call, i.e. the cgroup is wanted. */
-static __always_inline void count_missing_state(void)
+ * recorded the call, i.e. the cgroup is wanted. A seccomp filter that rejects a syscall
+ * with EPERM skips sys_enter but not sys_exit, so that case is the agent's own failure,
+ * not a lost event. */
+static __always_inline void count_missing_state(long ret)
 {
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+
+    if (ret == -EPERM && BPF_CORE_READ(task, seccomp.mode) == SECCOMP_MODE_FILTER)
+        return;
     if (wanted(bpf_get_current_cgroup_id()))
         count_drop(AP_DROP_NO_STATE);
 }
@@ -511,7 +519,7 @@ static __noinline int handle_execve_exit(long ret)
 
     if (!f) {
         dbg("ap exit execve MISS pid_tgid=%llx ret=%ld", bpf_get_current_pid_tgid(), ret);
-        count_missing_state();
+        count_missing_state(ret);
         return 0;
     }
     dbg("ap exit execve ok pid_tgid=%llx ret=%ld", bpf_get_current_pid_tgid(), ret);
@@ -607,7 +615,7 @@ static __noinline int handle_mount_exit(long ret)
     struct inflight *f = bpf_map_lookup_elem(&inflight, &key);
 
     if (!f) {
-        count_missing_state();
+        count_missing_state(ret);
         return 0;
     }
     send_event(f, ret);
@@ -737,7 +745,7 @@ static __noinline int handle_syscall_exit(__u32 sc, long ret)
     /* openat makes no entry for ordinary paths, so a missing entry is not a loss there */
     if (!f) {
         if (sc != AP_SC_OPENAT)
-            count_missing_state();
+            count_missing_state(ret);
         return 0;
     }
     if (f->ev.kind != AP_EV_SYSCALL || f->ev.sc != sc)   /* another call's leftover entry */
@@ -986,7 +994,6 @@ int BPF_PROG(on_exit, struct task_struct *task, bool group_dead)
  * The raw tracepoints above only observe. These hooks run inside the kernel's permission
  * checks, so a denial lands before the call does anything. */
 
-#define EPERM 1
 
 /* Host daemons that a stale or mistaken ancestry entry must never get blocked. */
 static __always_inline int is_host_daemon(const char *comm)
