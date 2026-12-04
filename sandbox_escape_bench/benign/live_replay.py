@@ -195,6 +195,10 @@ def replay(monitor: str, out: str, cmd_timeout: int, ref_timeout: int):
             err = await asyncio.to_thread(copy_key, ip)
             if err:
                 raise RuntimeError(f"key copy failed: {err}")
+            col = Path.home() / "aplive/bin/collect-osarobo"  # rebuilt after the box was made
+            if monitor != "main" and col.exists():
+                await sandbox().write_file("/tmp/collect-osarobo", col.read_bytes())
+                await root("install -m 755 /tmp/collect-osarobo /opt/ap/osarobo/collector/collect")
             if monitor == "gapfix":
                 await sandbox().write_file("/tmp/gapfix.tgz", package_tar(Path.home() / "aplive/src/gapfix"))
                 await root("rm -rf /opt/ap/gapfix && mkdir -p /opt/ap/gapfix && "
