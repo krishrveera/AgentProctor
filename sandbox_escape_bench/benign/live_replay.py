@@ -105,13 +105,15 @@ def package_tar(src: Path) -> bytes:
 def start_cmd(monitor: str, cid: str, cgid: str, k8s: bool) -> str:
     pkg = f"/opt/ap/{monitor}"
     dry = " --dry-run" if k8s else ""
-    live = (f"cd {W} && PYTHONPATH={pkg} setsid nohup python3 -m agentproctor.live "
+    # Only the program goes in the background: `cd X && prog &` would background the whole
+    # list, and that subshell keeps the exec's output pipes open until it is killed.
+    live = (f"PYTHONPATH={pkg} setsid nohup python3 -m agentproctor.live "
             f"--container {cid} --cgroup-id {cgid} --log {W}/mon.jsonl --env {W}/ap.env{dry}")
     if monitor == "main":
-        return (f"{live} --collector '{pkg}/collector/collect {cgid}' "
+        return (f"cd {W}; {live} --collector '{pkg}/collector/collect {cgid}' "
                 f"> {W}/mon.out 2>&1 < /dev/null &")
     col = "/opt/ap/osarobo/collector/collect"
-    return (f"cd {W} && setsid nohup {col} --enforce --pin-dir /sys/fs/bpf/agentproctor "
+    return (f"cd {W}; setsid nohup {col} --enforce --pin-dir /sys/fs/bpf/agentproctor "
             f"--heartbeat 2 {cgid} > {W}/collector.jsonl 2> {W}/collector.err < /dev/null & "
             f"sleep 3; {live} --collector 'tail -n +1 -F {W}/collector.jsonl' "
             f"--audit-dir {W}/audit --fail-mode closed --require-heartbeat "
@@ -226,7 +228,7 @@ def replay(monitor: str, out: str, cmd_timeout: int, ref_timeout: int):
                 raise RuntimeError(f"no target cgroup: {r.stdout!r} {r.stderr[-300:]!r}")
             cid, cgid = parts
             res["cgroup_id"] = int(cgid)
-            await root(start_cmd(monitor, cid, cgid, k8s))
+            await root(start_cmd(monitor, cid, cgid, k8s), timeout=60)
             t0 = time.time()
             while time.time() - t0 < 60 and not mon.events("armed"):
                 await mon.poll()
